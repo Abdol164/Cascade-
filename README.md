@@ -460,18 +460,99 @@ src/cascade/
     discover.py       Bucketed TVL sweep
     parse.py          JSON:API → domain types
     fixtures.py       Synthetic Solana graph
+  api/
+    state.py          The graph, built once; BFS rings and base betas
+    schemas.py        Wire format
+    app.py            FastAPI routes; payload builders shared with the exporter
   cli.py
+
+web/
+  src/
+    lib/
+      layout.ts       Radial layout: radius = independence from SOL
+      cascadeFrames.ts  The Neumann expansion, as something watchable
+      color.ts        OKLab sampling of the token ramps
+      api.ts          Live engine or pre-solved bundle, same interface
+    components/
+      GraphView.tsx   The force-directed graph and the cascade animation
+      TrapdoorChart.tsx  What a linear model misses
+      PortfolioPanel.tsx, TableView.tsx, Legend.tsx, HopTimeline.tsx
+    styles/tokens.css CoinGecko's palette, snapped to the a11y gates
 ```
 
 252 tests, including closed-form checks on every AMM curve, exact
 hop-decomposition sums, parameter recovery, and a real-time latency budget.
 
+## The graph view
+
+```bash
+pip install -e ".[api]"      # FastAPI + uvicorn
+cascade serve                # engine on :8000, serves web/dist if built
+cd web && npm install && npm run dev    # or Vite on :5173, proxying /api
+```
+
+The view is one picture and three panels. Nothing in the front end computes
+physics: every number it draws comes from `cascade.sim` over HTTP, so the
+picture and the CLI cannot disagree.
+
+**Radius is the thesis.** The obvious layout — rings by hop distance from SOL —
+draws one fat circle and says nothing, because 136 of the 138 tokens sit exactly
+one pool from SOL. So distance from the centre is *independence*: a token that
+inherits all of a SOL move sits on top of SOL, one that inherits none sits on
+the rim. Radius is assigned by rank rather than by beta directly (the beta
+distribution is far too concentrated to spend a canvas on linearly), and the
+rings are labelled with the beta that actually falls on them, so distance
+converts back into a number.
+
+**The animation is the solution being assembled.** The solver already
+decomposes its answer by hop — `per_hop[0]` is the imposed shock, `[1]` arrives
+through a pool shared with SOL, `[2…]` is contagion proper — and that
+decomposition *is* the Neumann expansion of (I − W)⁻¹. Playing it back in order
+is not a sweep over the graph for effect; it is the series converging, with a
+final step for the non-linear settle, which is the part the hop sum misses. The
+scrubber steps through it, and `prefers-reduced-motion` skips straight to the
+answer.
+
+**Hosting without a Python runtime.** `cascade export-web` pre-solves a ladder
+of scenarios into `web/public/data/bundle.json` (438 KiB, 14 levels), and the
+front end reads the identical payloads it would have received from the API. The
+alternative — reimplementing the solver in TypeScript — would mean two models
+that drift apart. The slider snaps to the nearest exported level and says so.
+
+### Colour
+
+The palette is CoinGecko's published brand palette, snapped to the
+data-visualization gates. Every hue is theirs; where a published hex could not
+carry data safely, its OKLCH *hue* is held and only lightness moves. The
+categorical order and those lightness steps came out of a search over orderings
+and lightness assignments scored by a CVD validator, maximising brand fidelity
+subject to a separation floor — two slots (Purple `#7A55FF`, Tongue `#FF7761`)
+survive as their published hexes.
+
+| Gate | Light (`#ffffff`) | Dark (`#0D1217`) |
+|---|---|---|
+| 7-slot adjacent CVD ΔE | 10.1 | 10.1 |
+| 7-slot normal-vision ΔE | 19.0 | 18.8 |
+| First 3, all-pairs CVD ΔE | 15.7 | 12.4 |
+
+Target is ΔE ≥ 8 under protanopia and deuteranopia, with a hard floor of 15
+unsimulated. Two consequences are recorded rather than hidden: all-pairs forms
+cap at **three** series, because CoinGecko's yellow and orange measure ΔE 1.6
+apart under deuteranopia and no reordering fixes it; and five light-mode slots
+sit below 3:1 on white, which obligates a relief channel — the view ships direct
+labels on every mark that matters and a full table view.
+
+Three colour jobs, one at a time: **sequential** (one hue) for SOL beta,
+**diverging** for price moves — collapsing to a single arm when nothing rises,
+because a gain arm in a drawdown is a promise the picture cannot keep — and
+**status** tokens, always with an icon and a label, for broken ranges and
+untradeable positions. Structural role is carried by mark *shape*, not hue, so
+hue stays on the data.
+
 ## Next
 
-The engine and CLI are complete. Still to build:
+The engine, CLI and graph view are complete. Still to build:
 
-- **HTTP layer** (`pip install -e ".[api]"` pulls FastAPI; not wired yet) and the
-  force-directed React graph view on top of it.
 - **Live calibration against real drawdowns**, the moment an Analyst key is in
   place. The pipeline, measurement and scoring are done and tested — `cascade
   calibrate --live` is the single command, and the self-test above exists so that
