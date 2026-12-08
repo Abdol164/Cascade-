@@ -24,4 +24,3 @@ web/tsconfig.tsbuildinfo
 
 # Vercel link + the OIDC token it writes alongside it
 .vercel/
-.env.local
