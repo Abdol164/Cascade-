@@ -19,7 +19,9 @@ node_modules/
 web/dist/
 .DS_Store
 
-# generated screenshot harness
 web/dist/
-web/public/data/*.tmp
 web/tsconfig.tsbuildinfo
+
+# Vercel link + the OIDC token it writes alongside it
+.vercel/
+.env.local
