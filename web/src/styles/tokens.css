@@ -1,0 +1,240 @@
+/* ============================================================================
+   Cascade design tokens — CoinGecko's published brand palette, snapped to the
+   data-visualization gates.
+
+   Every hue here is a CoinGecko brand hue (brand.coingecko.com/visual-identity
+   /color). Where a published hex could not carry data safely, its OKLCH *hue*
+   is held and only lightness moves — the documented snap-to-passing procedure.
+   The categorical order and those lightness steps were not chosen by eye: they
+   came out of a search over orderings and lightness assignments, scored by the
+   validator, maximising brand fidelity subject to a protanopia/deuteranopia
+   separation floor.
+
+   Validator results (OKLab ΔE ×100, Machado-Oliveira-Fernandes 2009, severity 1):
+
+     7-slot adjacent, light on #ffffff   worst CVD 10.1 · worst normal-vision 19.0
+     7-slot adjacent, dark  on #0D1217   worst CVD 10.1 · worst normal-vision 18.8
+     7-slot adjacent, dark  on #1B232D   worst CVD 10.1 · worst normal-vision 18.8
+     first 3, all-pairs, light            worst CVD 15.7 · worst normal-vision 22.6
+     first 3, all-pairs, dark             worst CVD 12.4 · worst normal-vision 20.3
+
+   Target is CVD >= 8, hard floor on normal vision >= 15. All clear.
+
+   SERIES CAP. All-pairs forms (scatter, bubble, map, small multiples) cap at
+   THREE slots: slot 4 (yellow) against slot 2 (orange) measures ΔE 1.6 under
+   deuteranopia and 10.8 unsimulated, so it fails both gates. No reordering
+   fixes it — CoinGecko's accent palette holds seven distinct hue families and
+   its yellow and orange are genuinely close. Past three series in those forms,
+   fold the tail into "Other" or facet.
+
+   LIGHT-MODE CONTRAST. Five of the seven light slots sit below 3:1 on white
+   (2.05–2.60:1): CoinGecko's accents are bright by design and darkening them
+   far enough to clear 3:1 would leave the brand behind. The validator marks
+   this WARN, not FAIL, and it is not dismissable — it obligates a relief
+   channel. This app ships two: every mark that matters is directly labelled,
+   and a full table view is one keystroke away. Dark mode clears 3:1 outright.
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* -- surfaces & ink (Moon Dust, light) --------------------------------- */
+  --plane:            #f8fafc;   /* Moon Dust 1  — page */
+  --surface-1:        #ffffff;   /* Moon Light   — cards, chart surface */
+  --surface-2:        #f1f5f9;   /* Moon Dust 2  — raised / inputs */
+  --surface-3:        #eff2f5;   /* Moon Dust 3  — wells, hover wash */
+  --text-primary:     #0f172a;   /* Moon Dust 10 */
+  --text-secondary:   #475569;   /* Moon Dust 7  — axis, legend, subtitle */
+  --text-tertiary:    #64748b;   /* Moon Dust 6  — hints */
+  --grid:             #eff2f5;   /* Moon Dust 3  — hairline grid */
+  --axis:             #cbd5e1;   /* Moon Dust 4  — baseline */
+  --border:           rgba(15, 23, 42, 0.10);
+  --border-strong:    rgba(15, 23, 42, 0.18);
+  --shadow:           0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.06);
+
+  /* -- brand accent: Gecko Green, reserved for the live signal ------------ */
+  /* Not a data scale. It marks the propagating wavefront, focus rings and
+     active controls — the one place the brand speaks instead of the data. */
+  --gecko:            #4bcc00;
+  --gecko-ink:        #2f8000;   /* Gecko hue, darkened for text on light */
+  --gecko-wash:       rgba(75, 204, 0, 0.12);
+
+  /* -- categorical theme (7 slots, fixed order, never cycled) ------------- */
+  --series-1:         #23b3ff;   /* Sky      */
+  --series-2:         #f99100;   /* Lambo    */
+  --series-3:         #7a55ff;   /* Purple   (published hex, unchanged) */
+  --series-4:         #ceb500;   /* Yellow   */
+  --series-5:         #00a33c;   /* Success  */
+  --series-6:         #ff79eb;   /* Pink     */
+  --series-7:         #ff7761;   /* Tongue   (published hex, unchanged) */
+
+  /* -- sequential: Sky hue, steps 100→700 -------------------------------- */
+  /* Ordinal use (discrete ordered marks) starts no lighter than step 300:
+     step 250 measures 1.73:1 on white and fails the 2:1 ordinal floor. */
+  --seq-100:          #dbf0ff;
+  --seq-150:          #c1e5ff;
+  --seq-200:          #a5daff;
+  --seq-250:          #84cdff;
+  --seq-300:          #5dc0ff;   /* light-mode ordinal floor, 2.01:1 */
+  --seq-350:          #20b3ff;
+  --seq-400:          #00a3ec;
+  --seq-450:          #0091d3;
+  --seq-500:          #0080ba;
+  --seq-550:          #006fa3;
+  --seq-600:          #00608d;
+  --seq-650:          #005179;
+  --seq-700:          #004567;
+
+  /* -- diverging: Danger Red ↔ Success Green, neutral gray midpoint ------- */
+  /* Warm/cool poles that read as opposite, and CoinGecko's own down/up
+     convention. The midpoint is gray so zero reads as nothing. */
+  --div-loss-4:       #db0010;   /* deepest loss */
+  --div-loss-3:       #ff463d;
+  --div-loss-2:       #ff8b7d;
+  --div-loss-1:       #ffc4bc;   /* nearest zero */
+  /* The diverging midpoint must read as "nothing" AND still read as a mark.
+     Moon Dust 3 is the grid colour and disappears into the card, so a token
+     genuinely at zero would vanish rather than report zero. Moon Dust 4 is the
+     next step out: still neutral, still recessive, but visibly a node. */
+  --div-mid:          #cbd5e1;   /* Moon Dust 4 */
+  --div-gain-1:       #9fe8ae;
+  --div-gain-2:       #00c94c;
+  --div-gain-3:       #00a93e;
+  --div-gain-4:       #00782a;
+
+  /* -- status (fixed, never themed, always with icon + label) ------------- */
+  --status-good:      #00a83e;   /* Success Green  3.15:1 on white */
+  --status-warning:   #ffdd33;   /* Warning Yellow 1.34:1 — icon+label carries it */
+  --status-serious:   #ff7761;   /* Tongue         2.60:1 — icon+label carries it */
+  --status-critical:  #ff3a33;   /* Danger Red     3.56:1 on white */
+  --status-info:      #33c0ff;   /* Info Blue      2.07:1 — icon+label carries it */
+  --on-status:        #ffffff;
+  --on-status-warning: #0d1217;  /* APCA 86 vs -19 for white: ink wins */
+
+  --delta-up-ink:     #00702a;   /* success text, readable at body size */
+  --delta-down-ink:   #c91a14;
+
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+}
+
+/* Dark values are declared under both scopes: the media query covers the OS
+   setting, the [data-theme] scope covers the in-app toggle, which must win
+   both ways. The :not() guard lets a light stamp beat OS-dark; :where() keeps
+   the media block's specificity below the toggle scope. */
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+
+    --plane:          #0d1217;   /* Moon Night / Star Dust 10 */
+    --surface-1:      #1b232d;   /* Star Dust 9 */
+    --surface-2:      #212d3b;   /* Star Dust 8 */
+    --surface-3:      #384a61;   /* Star Dust 7 */
+    --text-primary:   #dfe5ec;   /* Star Dust 1 */
+    --text-secondary: #8ea3be;   /* Star Dust 3 */
+    --text-tertiary:  #5d7ca2;   /* Star Dust 5 */
+    --grid:           #212d3b;
+    --axis:           #384a61;
+    --border:         rgba(223, 229, 236, 0.12);
+    --border-strong:  rgba(223, 229, 236, 0.22);
+    --shadow:         0 1px 2px rgba(0, 0, 0, 0.5), 0 10px 32px rgba(0, 0, 0, 0.45);
+
+    --gecko:          #4bcc00;
+    --gecko-ink:      #71e42e;
+    --gecko-wash:     rgba(75, 204, 0, 0.16);
+
+    --series-1:       #00a6f1;
+    --series-2:       #de8100;
+    --series-3:       #7a55ff;
+    --series-4:       #b19c00;
+    --series-5:       #008931;
+    --series-6:       #e35fd1;
+    --series-7:       #ff5e46;
+
+    /* Sequential flips anchor in dark: light end recedes toward the surface,
+       so the ramp is read deep→bright. Ordinal use goes no darker than step
+       650 (2.20:1); step 700 measures 1.83:1 and fails the floor. */
+    --seq-100:        #004567;
+    --seq-150:        #005179;
+    --seq-200:        #00608d;
+    --seq-250:        #006fa3;
+    --seq-300:        #0080ba;
+    --seq-350:        #0091d3;
+    --seq-400:        #00a3ec;
+    --seq-450:        #20b3ff;
+    --seq-500:        #5dc0ff;
+    --seq-550:        #84cdff;
+    --seq-600:        #a5daff;
+    --seq-650:        #c1e5ff;
+    --seq-700:        #dbf0ff;
+
+    --div-loss-4:     #ff4b41;
+    --div-loss-3:     #eb0012;
+    --div-loss-2:     #c1000d;
+    --div-loss-1:     #7d0006;
+    --div-mid:        #384a61;   /* Star Dust 7 — visible on the dark card */
+    --div-gain-1:     #00531b;
+    --div-gain-2:     #007c2b;
+    --div-gain-3:     #009737;
+    --div-gain-4:     #00b443;
+
+    --delta-up-ink:   #53c556;
+    --delta-down-ink: #ff6a60;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --plane:            #0d1217;
+  --surface-1:        #1b232d;
+  --surface-2:        #212d3b;
+  --surface-3:        #384a61;
+  --text-primary:     #dfe5ec;
+  --text-secondary:   #8ea3be;
+  --text-tertiary:    #5d7ca2;
+  --grid:             #212d3b;
+  --axis:             #384a61;
+  --border:           rgba(223, 229, 236, 0.12);
+  --border-strong:    rgba(223, 229, 236, 0.22);
+  --shadow:           0 1px 2px rgba(0, 0, 0, 0.5), 0 10px 32px rgba(0, 0, 0, 0.45);
+
+  --gecko:            #4bcc00;
+  --gecko-ink:        #71e42e;
+  --gecko-wash:       rgba(75, 204, 0, 0.16);
+
+  --series-1:         #00a6f1;
+  --series-2:         #de8100;
+  --series-3:         #7a55ff;
+  --series-4:         #b19c00;
+  --series-5:         #008931;
+  --series-6:         #e35fd1;
+  --series-7:         #ff5e46;
+
+  --seq-100:          #004567;
+  --seq-150:          #005179;
+  --seq-200:          #00608d;
+  --seq-250:          #006fa3;
+  --seq-300:          #0080ba;
+  --seq-350:          #0091d3;
+  --seq-400:          #00a3ec;
+  --seq-450:          #20b3ff;
+  --seq-500:          #5dc0ff;
+  --seq-550:          #84cdff;
+  --seq-600:          #a5daff;
+  --seq-650:          #c1e5ff;
+  --seq-700:          #dbf0ff;
+
+  --div-loss-4:       #ff4b41;
+  --div-loss-3:       #eb0012;
+  --div-loss-2:       #c1000d;
+  --div-loss-1:       #7d0006;
+  --div-mid:          #384a61;
+  --div-gain-1:       #00531b;
+  --div-gain-2:       #007c2b;
+  --div-gain-3:       #009737;
+  --div-gain-4:       #00b443;
+
+  --delta-up-ink:     #53c556;
+  --delta-down-ink:   #ff6a60;
+}
