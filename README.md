@@ -1,0 +1,480 @@
+# Cascade — Cross-Token Contagion Simulator
+
+**CoinGecko Solana API Hackathon · Trading and Financial Markets**
+
+Every long-tail Solana token trades through SOL. When SOL falls, every TOKEN/SOL
+pool reprices TOKEN mechanically — the pool's internal ratio doesn't move, so the
+token's USD price goes with SOL. How much of that reaches the token depends on
+the pool's depth, on whether the token has a USDC pair acting as a floor, and on
+what happens to the tokens *that* token is paired against.
+
+Cascade maps the dependency graph and simulates what a shock to any node does to
+your portfolio.
+
+> **"If SOL drops 15% tonight, which of my five long-tail positions lose more
+> than 30%, which become untradeable, and which are actually independent?"**
+
+```
+$ cascade stress --sol -35
+
+                               Portfolio under SOL -35.0%
+┏━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━┓
+┃ position ┃     USD ┃    move ┃ 1st order ┃ 2nd+ order ┃ exit slip ┃ SOL beta ┃ floor ┃
+┡━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━┩
+│ T006     │ $12,000 │ -35.00% │   -35.00% │     +0.00% │      6.6% │     1.00 │ none  │
+│ jitoSOL  │  $4,000 │ -30.92% │   -30.92% │     +0.00% │      0.1% │     0.86 │ BROKE │
+│ TRAPDOOR │ $11,000 │ -19.82% │   -19.82% │     +0.00% │      1.1% │     0.51 │ BROKE │
+│ T062     │  $9,000 │  -8.27% │    -2.30% │     -5.97% │      1.9% │     0.20 │ yes   │
+│ BONK     │  $8,000 │  -6.48% │    -5.56% │     -0.92% │      0.2% │     0.16 │ yes   │
+│ INDIE    │  $6,000 │  +0.00% │    +0.00% │     +0.00% │      0.1% │    -0.00 │ yes   │
+└──────────┴─────────┴─────────┴───────────┴────────────┴───────────┴──────────┴───────┘
+
+$50,000 -> $41,121  (17.76% loss)
+6 positions, but 3.40 effective independent bets; portfolio SOL beta 0.48
+$4,000 is SOL or a staking wrapper of it -- the same exposure under different tickers.
+lost more than 30%: T006 (-35.0%), jitoSOL (-30.9%)
+```
+
+Read the `2nd+ order` column: **T062 takes nearly three quarters of its loss
+through tokens it isn't paired with.** No single-pool analysis finds that.
+
+---
+
+## Quick start
+
+Everything runs offline against a synthetic-but-structurally-faithful Solana
+graph. No key needed to see the whole engine work.
+
+```bash
+python3 -m venv .venv && ./.venv/bin/pip install -e ".[dev]"
+
+./.venv/bin/cascade doctor               # what's available right now
+./.venv/bin/cascade graph                # build and describe the graph
+./.venv/bin/cascade shock --sol -25      # who gets hit
+./.venv/bin/cascade stress --sol -35     # portfolio attribution
+./.venv/bin/cascade sweep                # ladder of shocks: find the cliffs
+./.venv/bin/cascade calibrate --self-test
+./.venv/bin/cascade monitor --replay     # live detection path
+./.venv/bin/pytest -q                    # 252 tests
+```
+
+To go live, put an Analyst-plan key in `.env` (see `.env.example`), set
+`CASCADE_OFFLINE=false`, and add `--live` to any command.
+
+---
+
+## The model
+
+The core of this project is one derivation. Everything else follows from it.
+
+### Arbitrage depth is the only thing a pool needs to tell you
+
+A pool doesn't reprice anything by itself. When SOL falls 15%, the TOKEN/SOL pool
+momentarily implies a TOKEN price 15% lower in USD. What happens next is
+arbitrage, and how far it gets is a question about cost.
+
+Let `a = ln S_A` be a token's log USD price and `q_j = ln p_j` pool *j*'s internal
+log price. Arbitrage enforces `a = q_j + b_c(j)` for each pool holding A, where
+`c(j)` is the counterparty. Moving pool *j*'s log price by `Δq` costs about
+`½ L_j (Δq)²` — the price-impact integral — which defines
+
+```
+L_j = |dV / d ln p|    (USD to move the pool's log price by 1)
+```
+
+Arbitrageurs compete gaps away, minimising total cost across A's pools:
+
+```
+min over Δa  of   Σ_j  ½ L_j (Δa − δ_c(j))²
+```
+
+whose stationary point is
+
+```
+            Σ_j L_j · δ_c(j)
+     Δa  =  ────────────────
+                Σ_j L_j
+```
+
+**A depth-weighted average of the shocks arriving through each pool** — derived,
+not assumed. Two consequences fall straight out:
+
+- A token whose only pool is a thin SOL pair has one term, weight 1, and
+  inherits SOL's move *in full*.
+- A token with a deep USDC pool gets a large `L` attached to a counterparty whose
+  shock is zero, dragging `Δa` toward zero. That's the "floor", and it's the same
+  formula.
+
+So every AMM family only has to answer one question: **what is your L?**
+
+### What L is, per family
+
+| Family | Arbitrage depth | Why it matters |
+|---|---|---|
+| Constant product | `L = R/4`, exactly | Derived from `(p'/p) = (x/(x+Δx))²`. A quarter of TVL moves the log price by 1. |
+| CLMM / DLMM | `κ(b)·R/4`, `κ(b) = 1/(1 − 1/√(1+b))` | ±1% range → κ ≈ 201, matching the published Uniswap v3 figure. `κ → 1` as `b → ∞`, which is the consistency check. |
+| Stableswap | Same geometry, narrow band | Flat near the peg, degrades once it goes. |
+| Oracle MM | `pass-through = 0` | **See below — this is the one most models get backwards.** |
+| Order book | Discounted TVL proxy | Depth is in resting orders we can't observe; discount rather than guess. |
+| Bonding curve | `0.35 · R/4` | One-sided inventory, no competing venue, wide fees. |
+
+Identical $1M of TVL spans **86k to 30M of arbitrage depth** across these
+families — a 350× range. TVL alone tells you almost nothing.
+
+### The oracle inversion
+
+Lifinity, SolFi and Obric don't price from reserves; they quote both legs from an
+external feed. So when SOL falls 15%, a TOKEN/SOL pool on one of these venues
+does **not** hand that 15% to TOKEN — it re-prices the pair so TOKEN stays at its
+own oracle value. The sticky internal ratio that makes constant product a conduit
+is actively reset here.
+
+For contagion purposes **an oracle pool behaves like a USDC pair, not a SOL
+pair**: an anchor to the outside world, not a channel from SOL. Cascade models it
+with `pass_through = 0` while keeping its depth. Treating these as ordinary AMMs
+is wrong twice over — it invents contagion that doesn't exist, and misses that
+they're among the few genuine shock absorbers in the graph.
+
+### Solving all orders at once
+
+Collecting the coefficients into a sparse matrix `W` turns the graph into
+`δ = Wδ` with shocked and anchored nodes pinned. Splitting into pinned `S` and
+free `F`:
+
+```
+(I − η·W_FF) δ_F  =  η·W_FS δ_S
+```
+
+A naive simulator walks outward from SOL — one hop, two hops, stop. That's a
+truncation, and where it stops is arbitrary. But
+
+```
+(I − W)⁻¹  =  I + W + W² + W³ + ...
+```
+
+so **the linear solve *is* the sum over all hop counts**, including the cycles
+hop-counting can't represent at all (A→B→A feedback, which is real whenever two
+long-tail tokens share a pool). One sparse factorisation replaces an unbounded
+walk, and is both more correct and faster. `η` is arbitrage efficiency, applied
+per hop so the shortfall compounds along a path.
+
+The per-hop terms are still available via the Neumann expansion — that's where
+the `1st order` / `2nd+ order` attribution columns come from, and they sum back
+to the exact result rather than approximating it.
+
+### Where it goes non-linear
+
+Two effects the linear solve can't express are the ones that turn a repricing
+into a cascade.
+
+**Regime breaks.** A CLMM pool is ~26× deeper than its TVL suggests while price
+stays in range, and about as deep as a constant-product pool once it doesn't.
+A 3% shock meets the deep version; a 25% shock meets the shallow one. So
+effective depth depends on the size of the gap, and the system is non-linear in
+the shock. *This is why a model fitted on quiet days under-predicts drawdowns: it
+measured the pool in the wrong regime.*
+
+Concentration buys depth, not capacity. A symmetric range still holds half its
+TVL on each side, so it absorbs the same dollar flow either way — it just runs
+out at a much smaller *price* move. The range breaks at `|g| = ln(1+b)`.
+
+**Liquidity drain.** The arbitrage that transmits the shock also changes the
+pool. For constant product there's a closed form: with `k` invariant, pool value
+is `2√(kP)·S_q`, so
+
+```
+R_new / R_old  =  √((1+δ_base)(1+δ_quote))
+```
+
+TVL follows the **geometric mean** of its two tokens' moves. A TOKEN/SOL pool
+whose legs both fall 15% is left 15% thinner, so it transmits the next increment
+harder. No fudge factor — it's the same invariant that gives impermanent loss.
+
+Drain and transmission are simultaneous, so Cascade solves for a fixed point in
+both: depths set prices, prices set drain, drain sets depths. **If it doesn't
+converge, that's the result** — feedback gain above 1 means no equilibrium, which
+is the formal signature of a cascade that doesn't settle, and it's reported as
+`runaway` rather than hidden behind an iteration cap.
+
+Here's the non-linearity in one table — a token conducted by a CPMM SOL pair and
+floored by a concentrated USDC pair:
+
+| SOL shock | pass-through | floor | nonlinear vs linear |
+|---:|---:|---|---:|
+| −5% | 0.175 | held | 1.00× |
+| −20% | 0.179 | held | 0.98× |
+| −30% | 0.182 | held | 0.97× |
+| −45% | **0.291** | **BROKE** | **1.19×** |
+| −60% | **0.499** | **BROKE** | **1.65×** |
+| −75% | **0.631** | **BROKE** | **1.87×** |
+
+Flat for a 30% drawdown, then the floor turns out to be a trapdoor. A linear
+model reading the same graph understates the −75% loss by almost half.
+
+### "Am I diversified?"
+
+Holding six tokens that all price through SOL is one bet with six names on it.
+Cascade builds the covariance the *graph* implies — each position decomposed into
+its SOL loading `β_i` (read off the transmission matrix, so it already includes
+every hop) and an idiosyncratic axis of weight `√(1−β_i²)` — and reports the
+eigenvalue participation ratio:
+
+```
+N_eff  =  (Σ λ_k)² / Σ λ_k²
+```
+
+Six independent positions give 6. Six that are all SOL beta give ≈1. Covariance
+rather than correlation, so position *size* counts: a 1% position isn't a full
+bet however independent it is.
+
+### "Can I get out?"
+
+The question most stress tests skip. Selling size `V` must leave every pool
+holding the token at the same price — otherwise there's an arbitrage — so the
+exit impact is the single `g` solving `Σ_j V_j(g) = V`, found by bisection.
+Critically, it's measured on **post-cascade** pool state: the drawdown has
+already drained the pools you'd be selling into. Exit liquidity measured on
+pre-shock depth is how people conclude they can leave a position they can't.
+
+---
+
+## Calibration
+
+A model whose predictions don't match reality is decoration. Five parameters are
+free; everything else (`κ(b)`, `L = R/4`, the geometric-mean drain) is derived,
+because a model with a knob per behaviour fits anything and predicts nothing.
+
+### The measurement trick
+
+The obvious way to measure transmission is to pull two USD series and regress
+one on the other. It's also the noisy way — both are built from the same pools,
+so the regression confounds the thing being measured with the mechanism
+producing it.
+
+CoinGecko's OHLCV endpoint takes **`currency=token`**, returning the
+**pool-internal ratio** instead of a USD price. Since
+
+```
+ln P_TOKEN  =  ln R_TOKEN/SOL  +  ln P_SOL
+```
+
+realised pass-through reads off directly:
+
+```
+β_obs  =  1  +  δ_ratio / δ_SOL
+```
+
+- ratio flat through the drawdown → **β = 1**, the pool transmitted everything
+- ratio rose exactly as SOL fell → **β = 0**, arbitrage absorbed all of it
+- ratio fell too → **β > 1**, the pool amplified
+
+One series per pool plus one aggregate SOL series, no statistics required —
+cheaper in credits and far less noisy than a two-series regression.
+
+### Scoring, honestly
+
+Against the null this project exists to beat: **everything on Solana has SOL beta
+1**. That's not a straw man — for the long tail it's very nearly right, which is
+exactly why a contagion model has to beat it to justify itself.
+
+Events are withheld **by event, not by observation**, because observations within
+one drawdown share market state and a random split would leak.
+
+```
+$ cascade calibrate --self-test
+
+┏━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┓
+┃ parameter      ┃  start ┃ fitted ┃  truth ┃ sensitivity ┃ status       ┃
+┡━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━━┩
+│ clmm_band      │ 0.0800 │ 0.0254 │ 0.0350 │       0.769 │ ok           │
+│ dlmm_band      │ 0.0500 │ 0.0147 │ 0.0200 │       0.736 │ ok           │
+│ stable_band    │ 0.0150 │ 0.0005 │ 0.0080 │       0.000 │ unidentified │
+│ turnover_tau   │ 0.0500 │ 0.0610 │ 0.1500 │       0.086 │ weak         │
+│ arb_efficiency │ 1.0000 │ 0.8088 │ 0.8200 │       1.000 │ ok           │
+└────────────────┴────────┴────────┴────────┴─────────────┴──────────────┘
+
+in-sample  MAE 0.1482 -> 0.0247   R2 0.5169 -> 0.9806
+naive 'everything is SOL beta 1'  MAE 0.3561  R2 -2.4108  ->  model is 93.1% better
+holdout (unseen events) n=135 MAE 0.0272 R2 0.9772 improvement 92.2%
+note: not constrained by these observations, value is the starting guess: stable_band
+note: only weakly constrained, wide uncertainty: turnover_tau
+```
+
+This run fits data the model generated from known parameters — the validation
+that the fitter works at all, so that a disappointing fit against the market can
+be attributed to the market rather than the optimiser. `arb_efficiency` comes
+back at 0.809 against a truth of 0.820.
+
+Note what it refuses to claim. **`stable_band` is reported as unidentified**, not
+as a measurement: the fixture's only stableswap pool sits between two pinned
+stablecoins, so moving the parameter changes no token's pass-through and the
+optimiser left it wherever it started. The Jacobian's column norms at the
+solution are what detect that. Quoting four decimal places for a number the data
+never constrained is the easiest way to make a model look better than it is.
+
+---
+
+## Discovery at scale
+
+The megafilter returns **20 pools per page** behind a page ceiling. Sorting by
+TVL descending and paging therefore yields a couple of hundred pools and stops —
+and it's the wrong couple of hundred, since the deepest pools on Solana are the
+majors while the tokens that actually cascade are in the thin tail.
+
+The fix is to stop asking for one ordered list and **partition the TVL axis**.
+`reserve_in_usd_min` / `reserve_in_usd_max` turn one unreachable ranking into
+many short reachable ones — `[$50M, ∞)`, `[$20M, $50M)`, … `[$5k, $10k)` —
+spaced geometrically because pool TVL is roughly log-uniform, so no bucket
+overflows while the next sits empty. Buckets sweep concurrently behind a
+semaphore, bounded by a client-side rate limiter rather than by latency.
+
+Two further passes matter as much:
+
+- **Neighbourhood expansion.** Any TVL floor excludes the shallowest pools, and
+  those are the most contagious edges — a $30k TOKEN/SOL pool transmits almost
+  perfectly. For every token you actually hold, Cascade queries
+  `/tokens/{address}/pools` directly, so your own exposure is never left to a
+  cutoff.
+- **Closure**, over newly discovered counterparties, so a token whose USDC pair
+  simply wasn't fetched doesn't appear to be pure SOL beta.
+
+The discovery report is part of the deliverable, not debug output: a contagion
+number is only as good as the completeness of the graph behind it, and
+`frontier_tokens` says how much graph is still missing.
+
+---
+
+## Live monitoring
+
+A tick arrives roughly every second per actively traded token, so the monitor
+runs at two speeds:
+
+- **Every tick** — fold in prices and depth. No solve.
+- **On a trigger** — SOL past a threshold, *or* watched depth falling — re-solve
+  and project. Debounced, so a burst gives one projection rather than fifty.
+
+Measured: **0.3 ms median** per full-graph projection, against the spec's
+one-second budget. That's what the linear all-orders solve buys.
+
+The feed's `tr` field (total reserve across all pools) is more useful than it
+looks: when LPs pull out mid-drawdown it falls, every edge touching that token
+thins, and everything downstream transmits harder. Feeding it back means the
+monitor watches the thing that makes cascades *accelerate*, not just prices. A
+20% SOL move into a graph that has lost a third of its depth is a different event
+from the same move yesterday.
+
+```
+$ cascade monitor --replay --max-ticks 25
+[SOL moved -13.98%] SOL -13.98% -> portfolio -7.64%  (1 ms)  SOL -14.0%, T067 -14.0% ...
+[SOL moved -16.53%] SOL -16.53% -> portfolio -9.07%  (0 ms)  SOL -16.5%, T067 -16.5% ...
+25 ticks, 22 projection(s); median solve 0.3 ms
+```
+
+---
+
+## Where CoinGecko is essential
+
+| Endpoint | What it makes possible |
+|---|---|
+| `/onchain/pools/megafilter` | Builds the graph, including the thin long-tail pairs most vulnerable to contagion. Analyst+. |
+| `/onchain/networks/{n}/tokens/{a}/pools` | Expands around held positions below the discovery floor. |
+| `/onchain/.../ohlcv/{tf}` with **`currency=token`** | The calibration backbone. Returns the pool-internal ratio, which isolates transmission from the mechanism producing it. |
+| `/coins/{id}/market_chart` | Clean aggregated SOL series for event detection — better than any single pool, which carries its own noise. |
+| `/onchain/.../liquidity_events` | Pins the `lp_flight` term down from observation rather than assumption. |
+| `/onchain/.../trades` | Reconstructs how a specific cascade spread. |
+| WebSocket `OnchainSimpleTokenPrice` (G1) | Real-time detection; `tr` doubles as a live depth signal. |
+
+The `currency=token` parameter is the one that changed the design. It's the
+difference between inferring transmission from two noisy series and measuring it.
+
+---
+
+## What this does not do
+
+Stated plainly, because a stress test that hides its assumptions is worse than
+none.
+
+- **Calibration compares a past window against today's reserves.** CoinGecko
+  doesn't serve historical pool TVL directly, so attribution is only valid
+  insofar as pool composition was similar. Event windows are capped to limit the
+  drift; reconstructing historical TVL from `liquidity_events` is the rigorous
+  fix and slots in behind the `Observation` type without touching the fitter.
+- **CLMM tick distributions are inferred, not observed.** No endpoint exposes
+  per-tick liquidity, so range width and in-range share are *calibrated
+  parameters* with a documented physical meaning — not a fitted fudge.
+- **The off-chain anchor is the crudest part of the model.** "Has a CoinGecko
+  coin id" proxies for "has a real CEX market". Reading actual venue volume from
+  `/coins/{id}/tickers` and scaling by it is the obvious refinement; it's
+  isolated in one function for exactly that reason.
+- **Diversification uses one systematic factor.** Adding hub tokens as extra
+  axes without orthogonalising them against SOL would double-count, since those
+  hubs are themselves largely SOL beta. One factor errs toward reporting *less*
+  diversification — the safe direction.
+- **The fee deadband is excluded from the non-linear fixed point.** It's a soft
+  threshold on the arbitrage residual, and expressing it as a depth change
+  creates a discontinuity that makes the iterate limit-cycle across the
+  no-arbitrage boundary. Bounded by twice the swap fee against 15–30% shocks, so
+  dropping it costs little and buys unconditional stability. It still applies in
+  the exit-liquidity calculation, where gaps genuinely are that small.
+- **A few pools sitting exactly on a range boundary chatter indefinitely.** That's
+  a property of a non-smooth model, not a numerical failure — convergence is
+  judged on RMS residual and the max is reported separately.
+- **Shocks propagate instantaneously.** There is no notion of how long arbitrage
+  takes, so this models the equilibrium after a shock, not the path to it.
+
+One result worth flagging because it's counter-intuitive: **raising `lp_flight`
+can make the modelled price move *smaller*.** A departing LP drains the pool
+whose legs fell furthest — on a TOKEN/SOL pair, the SOL conduit itself, whose
+geometric-mean decline dwarfs that of a TOKEN/USDC pair with one pinned leg. The
+conduit thins faster than the floor, so the token's SOL beta falls. What
+unambiguously worsens is the ability to leave. A price that looks better because
+nobody can trade it is not good news, which is why exit slippage sits beside
+every price move.
+
+---
+
+## Layout
+
+```
+src/cascade/
+  types.py            Tokens, pools, DEX-family classification
+  amm/
+    base.py           The derivation: arbitrage depth from cost minimisation
+    constant_product.py   L = R/4, closed form
+    clmm.py           κ(b) = 1/(1−1/√(1+b)), two-regime cliff
+    quoted.py         Oracle MMs (pass-through 0) and order books
+    bonding.py        Launch curves
+  graph/model.py      Sparse token-pool graph
+  sim/
+    transmission.py   Assemble W, solve all orders, hop decomposition
+    cascade.py        Non-linear fixed point: regime breaks + drain
+    live.py           WebSocket monitor
+  portfolio/stress.py Attribution, exit liquidity, effective bets
+  calibrate/
+    events.py         Drawdown detection
+    measure.py        β = 1 + δ_ratio/δ_SOL
+    fit.py            Least squares + identifiability
+    pipeline.py       Collection, and synthetic self-validation
+  data/
+    coingecko.py      Async client, rate limiting, caching
+    discover.py       Bucketed TVL sweep
+    parse.py          JSON:API → domain types
+    fixtures.py       Synthetic Solana graph
+  cli.py
+```
+
+252 tests, including closed-form checks on every AMM curve, exact
+hop-decomposition sums, parameter recovery, and a real-time latency budget.
+
+## Next
+
+The engine and CLI are complete. Still to build:
+
+- **HTTP layer** (`pip install -e ".[api]"` pulls FastAPI; not wired yet) and the
+  force-directed React graph view on top of it.
+- **Live calibration against real drawdowns**, the moment an Analyst key is in
+  place. The pipeline, measurement and scoring are done and tested — `cascade
+  calibrate --live` is the single command, and the self-test above exists so that
+  a poor result can be attributed to the market rather than the fitter.
+- **Historical TVL reconstruction** from `liquidity_events`, which removes the
+  largest caveat in the calibration.

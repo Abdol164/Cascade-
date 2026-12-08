@@ -13,10 +13,19 @@ dependencies = [
   "httpx>=0.27",
   "pydantic>=2.6",
   "pydantic-settings>=2.2",
+  "websockets>=12.0",
+  "typer>=0.12",
+  "rich>=13.7",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.4", "hypothesis>=6.100"]
+# The HTTP layer the React front end will sit on. Not built yet: the engine came
+# first, so these are not pulled in by a default install.
+api = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+
+[project.scripts]
+cascade = "cascade.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]

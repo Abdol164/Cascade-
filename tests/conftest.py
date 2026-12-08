@@ -6,8 +6,9 @@ import pytest
 
 from cascade.amm import CurveParams
 from cascade.data.discover import estimate_external_anchors
-from cascade.data.fixtures import synthetic_pools
+from cascade.data.fixtures import synthetic_pools, synthetic_portfolio
 from cascade.graph.model import TokenGraph
+from cascade.portfolio.stress import Position
 from cascade.sim import transmission as tx
 from cascade.types import Pool, Token
 
@@ -27,6 +28,11 @@ def fixture_graph() -> TokenGraph:
 @pytest.fixture
 def fixture_system(fixture_graph: TokenGraph) -> tx.TransmissionSystem:
     return tx.build_system(fixture_graph)
+
+
+@pytest.fixture
+def fixture_positions() -> list[Position]:
+    return [Position(mint=m, usd_value=v) for m, v in synthetic_portfolio().items()]
 
 
 @pytest.fixture
