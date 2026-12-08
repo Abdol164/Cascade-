@@ -555,5 +555,131 @@ def doctor() -> None:
         )
 
 
+# --------------------------------------------------------------------------
+# web
+# --------------------------------------------------------------------------
+
+WEB_LEVELS = [
+    -1.0, -2.5, -5.0, -7.5, -10.0, -12.5, -15.0,
+    -20.0, -25.0, -30.0, -40.0, -50.0, -60.0, -75.0,
+]
+
+
+@app.command()
+def serve(
+    host: Annotated[str, typer.Option(help="Interface to bind.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="Port to bind.")] = 8000,
+    reload: Annotated[bool, typer.Option(help="Reload on source changes.")] = False,
+) -> None:
+    """Run the HTTP engine behind the graph view.
+
+    Serves ``web/dist`` when it has been built, so this one process is the whole
+    application; in development Vite serves the front end and proxies here.
+    """
+    try:
+        import uvicorn
+    except ModuleNotFoundError:
+        console.print(
+            "[red]uvicorn is not installed.[/red] Install the API extra:\n"
+            '  pip install -e ".[api]"'
+        )
+        raise typer.Exit(1) from None
+
+    console.print(f"engine on [cyan]http://{host}:{port}[/cyan]")
+    uvicorn.run("cascade.api.app:app", host=host, port=port, reload=reload)
+
+
+@app.command("export-web")
+def export_web(
+    out: Annotated[
+        Path, typer.Option(help="Bundle path to write.")
+    ] = Path("web/public/data/bundle.json"),
+    levels: Annotated[
+        str, typer.Option(help="Comma-separated SOL percentages to pre-solve.")
+    ] = "",
+    lp_flight: Annotated[float, typer.Option(help="LP flight for every level.")] = 0.0,
+) -> None:
+    """Pre-solve a scenario ladder into a static bundle.
+
+    Static hosting has no Python runtime, so the graph view cannot call the
+    solver. Rather than reimplement the physics in TypeScript -- which would
+    give two models that disagree -- the ladder is solved here, once, and the
+    front end reads the same payloads it would have received over HTTP. The
+    scenario slider then snaps to the nearest exported level and says so.
+    """
+    from cascade.api.app import (
+        graph_payload,
+        meta_payload,
+        portfolio_payload,
+        scenario_payload,
+        trapdoor_payload,
+    )
+    from cascade.api.state import default_positions, engine
+
+    want = (
+        [float(x) for x in levels.split(",") if x.strip()] if levels else list(WEB_LEVELS)
+    )
+    state = engine()
+
+    def thin(obj: object, places: int = 4) -> object:
+        """Round every float in the payload. At four decimal places a price move
+        is resolved to a hundredth of a basis point, which is far finer than the
+        model's own accuracy, and it roughly halves the bundle."""
+        if isinstance(obj, float):
+            return round(obj, places)
+        if isinstance(obj, dict):
+            return {k: thin(v, places) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [thin(v, places) for v in obj]
+        return obj
+
+    positions = [
+        {
+            "mint": mint,
+            "usd": usd,
+            "symbol": (
+                state.graph.tokens[state.graph.id_of(mint)].symbol
+                if _has_token(state.graph, mint)
+                else ""
+            ),
+        }
+        for mint, usd in default_positions().items()
+    ]
+
+    scenarios: dict[str, object] = {}
+    portfolios: dict[str, object] = {}
+    with console.status("solving ladder...") as status:
+        for pct in want:
+            status.update(f"solving SOL {pct:+.1f}%")
+            key = f"{pct:.2f}"
+            scenarios[key] = thin(scenario_payload(state, pct, lp_flight))
+            portfolios[key] = thin(portfolio_payload(state, pct, lp_flight, []))
+
+    bundle = {
+        "meta": meta_payload(state),
+        "trapdoor": thin(trapdoor_payload(state, want)),
+        "graph": thin(graph_payload(state)),
+        "positions": positions,
+        "scenarios": scenarios,
+        "portfolios": portfolios,
+        "levels": want,
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(bundle, separators=(",", ":")))
+    size = out.stat().st_size / 1024
+    console.print(
+        f"wrote [cyan]{out}[/cyan] -- {len(want)} levels, "
+        f"{state.graph.n_tokens} tokens, {state.graph.n_pools} pools, {size:.0f} KiB"
+    )
+
+
+def _has_token(graph: TokenGraph, mint: str) -> bool:
+    try:
+        graph.id_of(mint)
+    except KeyError:
+        return False
+    return True
+
+
 if __name__ == "__main__":  # pragma: no cover
     app()
