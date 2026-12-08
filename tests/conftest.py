@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from cascade.amm import CurveParams
+from cascade.data.discover import estimate_external_anchors
 from cascade.data.fixtures import synthetic_pools
 from cascade.graph.model import TokenGraph
 from cascade.sim import transmission as tx
@@ -18,7 +19,9 @@ def params() -> CurveParams:
 
 @pytest.fixture
 def fixture_graph() -> TokenGraph:
-    return TokenGraph.from_pools(synthetic_pools())
+    graph = TokenGraph.from_pools(synthetic_pools())
+    graph.external_anchor_usd = estimate_external_anchors(graph)
+    return graph
 
 
 @pytest.fixture
