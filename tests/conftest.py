@@ -5,8 +5,50 @@ from __future__ import annotations
 import pytest
 
 from cascade.amm import CurveParams
+from cascade.data.fixtures import synthetic_pools
+from cascade.graph.model import TokenGraph
+from cascade.sim import transmission as tx
+from cascade.types import Pool, Token
 
 
 @pytest.fixture(scope="session")
 def params() -> CurveParams:
     return CurveParams()
+
+
+@pytest.fixture
+def fixture_graph() -> TokenGraph:
+    return TokenGraph.from_pools(synthetic_pools())
+
+
+@pytest.fixture
+def fixture_system(fixture_graph: TokenGraph) -> tx.TransmissionSystem:
+    return tx.build_system(fixture_graph)
+
+
+@pytest.fixture
+def tok():
+    def make(symbol: str, **kwargs) -> Token:
+        return Token(address=f"Mint{symbol}", symbol=symbol, **kwargs)
+
+    return make
+
+
+@pytest.fixture
+def pool_factory(tok):
+    counter = {"n": 0}
+
+    def make(base: str, quote: str, tvl: float, **kwargs) -> Pool:
+        counter["n"] += 1
+        return Pool(
+            address=f"pool{counter['n']}",
+            base=tok(base) if isinstance(base, str) else base,
+            quote=tok(quote) if isinstance(quote, str) else quote,
+            reserve_usd=tvl,
+            base_price_usd=kwargs.pop("base_price_usd", 1.0),
+            quote_price_usd=kwargs.pop("quote_price_usd", 1.0),
+            volume_24h_usd=kwargs.pop("volume_24h_usd", tvl * 5.0),
+            **kwargs,
+        )
+
+    return make
