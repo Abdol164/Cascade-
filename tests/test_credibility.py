@@ -1,0 +1,133 @@
+"""Screening pools that claim numbers contradicting themselves.
+
+The constants here are not invented. ``ՍЅᎠТ / ՍЅᎠТ`` was the top result of
+CoinGecko's Solana megafilter by 24h volume on 2026-12-09, and the reference
+distribution came from the top 100 pools in that same response.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cascade.data.credibility import (
+    MAX_USD_PER_TRADE,
+    fold_confusables,
+    impersonates,
+    screen_pools,
+    usd_per_trade,
+)
+from cascade.graph.model import TokenGraph
+
+# The live forgery, verbatim: Armenian SEH, Cyrillic DZE, Cherokee A, Cyrillic TE.
+SPOOF = "ՍЅᎠТ"
+
+
+def test_the_live_forgery_folds_to_the_ticker_it_imitates():
+    assert SPOOF.isascii() is False
+    assert fold_confusables(SPOOF) == "USDT"
+    assert impersonates(SPOOF) == "USDT"
+
+
+def test_a_real_ticker_is_not_an_impersonation():
+    # The attack is spelling a trusted ticker in another script. A token
+    # actually called USDT is spelled in ASCII and must pass.
+    for symbol in ("USDT", "USDC", "SOL", "jitoSOL", "BONK"):
+        assert impersonates(symbol) is None
+
+
+def test_non_ascii_symbols_that_imitate_nothing_are_left_alone():
+    # Blanket-banning non-ASCII would quietly delete legitimate tokens, which
+    # biases the graph just as surely as keeping a fake one.
+    for symbol in ("Ethereum", "日本円", "Ñu", "Ξ", "кот"):
+        assert impersonates(symbol) is None
+
+
+def test_fullwidth_and_math_variants_fold_too():
+    assert impersonates("ＵＳＤＣ") == "USDC"
+    assert impersonates("\U0001d414\U0001d412\U0001d403\U0001d402") == "USDC"
+
+
+def test_usd_per_trade_matches_the_observed_forgery(pool_factory):
+    pool = pool_factory(
+        "A", "B", 1_119_813_052.0, volume_24h_usd=954_481_001.0, tx_count_24h=16
+    )
+    assert usd_per_trade(pool) == pytest.approx(59_655_062.6, rel=1e-6)
+
+
+def test_usd_per_trade_is_zero_when_there_are_no_trades(pool_factory):
+    pool = pool_factory("A", "B", 1e6, volume_24h_usd=1e9, tx_count_24h=0)
+    assert usd_per_trade(pool) == 0.0
+
+
+def test_real_solana_pools_survive_the_screen(pool_factory):
+    # Measured from the live top-100: dollars per trade ran p50 $420,
+    # p95 $616, with the largest legitimate value $14,797.
+    pools = [
+        pool_factory("SOL", "USDC", 14_874_673.0, volume_24h_usd=75_306_578.0, tx_count_24h=78_014),
+        pool_factory("SOL", "USDC", 2_418_678.0, volume_24h_usd=34_442_389.0, tx_count_24h=18_632),
+        pool_factory("syrupUSDC", "USDC", 4_988_642.0, volume_24h_usd=5_371_468.0, tx_count_24h=363),
+        pool_factory("WBTC", "SOL", 1_305_520.0, volume_24h_usd=6_462_188.0, tx_count_24h=74_168),
+        pool_factory("USDT", "USDC", 1_089_341.0, volume_24h_usd=11_600_334.0, tx_count_24h=73_378),
+    ]
+    screening = screen_pools(pools)
+    assert screening.rejected == []
+    assert len(screening.kept) == 5
+
+
+def test_the_forgery_is_rejected_and_its_claimed_tvl_reported(pool_factory, tok):
+    real = pool_factory(
+        "SOL", "USDC", 14_874_673.0, volume_24h_usd=75_306_578.0, tx_count_24h=78_014
+    )
+    fake = pool_factory(
+        tok(SPOOF), tok(SPOOF), 1_119_813_052.0,
+        volume_24h_usd=954_481_001.0, tx_count_24h=16,
+    )
+    screening = screen_pools([real, fake])
+    assert [p.base.symbol for p in screening.kept] == ["SOL"]
+    assert screening.reasons() == {"impersonated symbol": 1}
+    assert screening.rejected_tvl == pytest.approx(1_119_813_052.0)
+    assert "1,119,813,052" in screening.describe()
+
+
+def test_trade_size_catches_a_forgery_with_an_honest_looking_name(pool_factory):
+    # The symbol rule is the weaker of the two: picking Latin characters costs
+    # an attacker nothing. Inflating volume while also manufacturing a
+    # plausible number of distinct trades does not.
+    fake = pool_factory(
+        "WHALE", "USDC", 9e8, volume_24h_usd=8e8, tx_count_24h=40
+    )
+    screening = screen_pools([fake])
+    assert screening.kept == []
+    assert screening.reasons() == {"implausible trade size": 1}
+
+
+def test_a_thin_new_pool_is_not_judged_on_too_few_trades(pool_factory):
+    # A genuinely new pool can show one large first fill. Judging it on the
+    # ratio would reject real venues; the TVL floor handles these instead.
+    young = pool_factory(
+        "NEW", "SOL", 50_000.0, volume_24h_usd=4e6, tx_count_24h=3
+    )
+    assert screen_pools([young]).kept == [young]
+
+
+def test_threshold_sits_well_clear_of_the_largest_real_observation():
+    # p99 of the live sample was $14,797. A threshold close to it would start
+    # deleting unusual but real venues.
+    assert MAX_USD_PER_TRADE / 14_797.0 > 15.0
+
+
+def test_screening_keeps_the_forgery_out_of_the_graph(pool_factory, tok):
+    real = pool_factory(
+        "SOL", "USDC", 14_874_673.0, volume_24h_usd=75_306_578.0, tx_count_24h=78_014
+    )
+    fake = pool_factory(
+        tok(SPOOF), tok(f"{SPOOF} "), 1_119_813_052.0,
+        volume_24h_usd=954_481_001.0, tx_count_24h=16,
+    )
+    # Unscreened, the forgery is the deepest pool in the graph and would set
+    # arbitrage depth for everything routing through it.
+    unscreened = TokenGraph.from_pools([real, fake])
+    assert max(p.reserve_usd for p in unscreened.pools) > 1e9
+
+    screened = TokenGraph.from_pools(screen_pools([real, fake]).kept)
+    assert max(p.reserve_usd for p in screened.pools) == pytest.approx(14_874_673.0)

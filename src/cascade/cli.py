@@ -80,6 +80,16 @@ def _load_graph(
                 min_tvl=min_tvl,
                 portfolio_mints=list(portfolio_mints),
             )
+            if report.screening and report.screening.rejected:
+                # Surfaced, not swallowed: a pool claiming a billion dollars
+                # that the screen threw away is something the reader should
+                # know happened, in either direction.
+                console.print(f"[yellow]{report.screening.describe()}[/yellow]")
+                for pool, why in report.screening.rejected[:5]:
+                    console.print(
+                        f"  [dim]dropped[/dim] {pool.base.symbol}/{pool.quote.symbol} "
+                        f"[dim]${pool.reserve_usd:,.0f} claimed — {why}[/dim]"
+                    )
             return graph, {"source": "coingecko", **report.summary()}
 
     return asyncio.run(fetch())

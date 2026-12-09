@@ -314,6 +314,46 @@ never constrained is the easiest way to make a model look better than it is.
 
 ---
 
+## Screening what discovery returns
+
+Discovery sorted by volume does not return the most important pools. It
+returns the pools *claiming* the largest numbers, and on a permissionless
+chain anyone can create a pool and claim anything in it. The first page of
+Solana's megafilter, fetched 2026-12-09, opened with this:
+
+```
+ՍЅᎠТ / ՍЅᎠТ    TVL $1,119,813,052    24h volume $954,481,001    16 trades
+```
+
+Two forgeries in one row. The symbol is a homoglyph of `USDT` built from
+Armenian `Ս` (U+054D), Cyrillic `Ѕ` (U+0405), Cherokee `Ꭰ` (U+13A0) and
+Cyrillic `Т` (U+0422) — not one Latin character. And the reported volume works
+out to **$59.7 million per trade** across twelve unique traders.
+
+Left in, it is not cosmetic. Arbitrage depth is proportional to reserves, so a
+fake $1.1B stable-stable pool becomes the deepest conduit in the graph and its
+largest dollar anchor — and every token touching it is reported as far better
+protected from a SOL drawdown than it is. Before the screen existed, it entered
+the graph as the single largest node, 75× the real SOL/USDC pool.
+
+The screen is economic first and typographic second, because picking Latin
+characters costs an attacker nothing while manufacturing plausible trade counts
+does not. The threshold is measured rather than guessed — across the top 100
+Solana pools by 24h volume, dollars per trade ran:
+
+| p50 | p75 | p90 | p95 | p99 | largest legitimate |
+|---|---|---|---|---|---|
+| $420 | $495 | $548 | $616 | $14,797 | $14,797 (syrupUSDC/USDC) |
+
+`MAX_USD_PER_TRADE` sits at $250,000 — 17× above the largest real observation,
+so an unusual venue has a wide margin, and still 238× below the forgery. Pools
+with fewer than ten trades are not judged on the ratio at all, since a genuinely
+new pool can show one large first fill.
+
+Rejections are recorded with their reason and surfaced by `cascade graph --live`,
+never filtered silently: dropping a real venue biases the graph just as surely as
+keeping a fake one, so both directions stay auditable.
+
 ## Discovery at scale
 
 The megafilter returns **20 pools per page** behind a page ceiling. Sorting by

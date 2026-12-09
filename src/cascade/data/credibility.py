@@ -1,0 +1,193 @@
+"""Screening pools whose reported numbers are not believable.
+
+Discovery sorted by volume does not return the most important pools. It
+returns the pools claiming the largest numbers, and on a permissionless chain
+anyone can create a pool and claim anything in it. The first page of Solana's
+megafilter, fetched 2026-12-09, opened with this:
+
+    ՍЅᎠТ / ՍЅᎠТ    TVL $1,119,813,052    24h volume $954,481,001    16 trades
+
+Two separate forgeries in one row. The symbol is a homoglyph of ``USDT`` built
+from Armenian ``Ս`` (U+054D), Cyrillic ``Ѕ`` (U+0405), Cherokee ``Ꭰ`` (U+13A0)
+and Cyrillic ``Т`` (U+0422) -- no Latin characters at all. And the reported
+volume works out to $59.7 million *per trade* across twelve unique traders.
+
+Left in, it is not a cosmetic blemish. Arbitrage depth is proportional to
+reserves, so a fake $1.1 billion stable-stable pool becomes the deepest conduit
+in the graph and the largest dollar anchor in it -- and every token that
+touches it is reported as far better protected from a SOL drawdown than it is.
+A contagion model that silently absorbs this produces confident, wrong numbers.
+
+The screen is therefore economic first and typographic second. Trade size is
+the primary test because it generalises: it costs an attacker nothing to pick
+Latin characters, but inflating volume while also manufacturing a plausible
+number of distinct trades is genuinely expensive.
+"""
+
+from __future__ import annotations
+
+import unicodedata
+from dataclasses import dataclass, field
+
+from cascade.types import Pool
+
+# Measured, not guessed. Across the top 100 Solana pools by 24h volume
+# (2026-12-09), dollars per trade ran:
+#
+#     p50 $420 · p75 $495 · p90 $548 · p95 $616 · p99 $14,797
+#
+# The largest legitimate value in that sample was syrupUSDC/USDC at $14,797.
+# The threshold sits ~17x above it, so an unusual but real venue has a wide
+# margin, and still rejects the forgery above by a factor of 238.
+MAX_USD_PER_TRADE = 250_000.0
+
+# Below this many trades the ratio is too noisy to judge: a genuinely new pool
+# can show two trades and a large first fill. Those are caught by the TVL floor
+# and by the liquidity model instead.
+MIN_TRADES_TO_JUDGE = 10
+
+#: Symbols worth impersonating. A homoglyph attack only pays off against a
+#: ticker people already trust.
+IMPERSONATION_TARGETS = frozenset(
+    {
+        "USDT", "USDC", "SOL", "WSOL", "USDS", "PYUSD", "FDUSD", "DAI",
+        "WBTC", "CBBTC", "BTC", "ETH", "WETH", "JITOSOL", "MSOL", "BSOL",
+        "JUPSOL", "INF", "JUP", "BONK", "WIF", "RAY", "PYTH", "JTO",
+    }
+)
+
+#: Characters that look like ASCII letters but are not, mapped to what they
+#: imitate. Confined to the scripts actually seen in Solana symbol spoofs
+#: (Cyrillic, Greek, Armenian, Cherokee, fullwidth, mathematical alphanumerics).
+_CONFUSABLES: dict[str, str] = {
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O",
+    "Р": "P", "С": "C", "Т": "T", "У": "Y", "Х": "X", "Ѕ": "S", "І": "I",
+    "Ј": "J", "Ԁ": "D", "Ԍ": "G", "Ԝ": "W", "а": "a", "е": "e", "о": "o",
+    "р": "p", "с": "c", "х": "x", "у": "y",
+    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K",
+    "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
+    "ο": "o", "ρ": "p", "ν": "v",
+    "Ս": "U", "Տ": "S", "Ց": "g", "Օ": "O", "Ժ": "d", "Լ": "L", "Ի": "h",
+    "Ꭰ": "D", "Ꭺ": "A", "Ꭼ": "E", "Ꮃ": "W", "Ꮋ": "H", "Ꮐ": "G", "Ꮖ": "I",
+    "Ꮒ": "h", "Ꮓ": "Z", "Ꮪ": "S", "Ꮮ": "L", "Ꮯ": "C", "Ꮲ": "P", "Ꮳ": "C",
+    "Ꮷ": "J", "Ꮸ": "G", "Ꮹ": "W", "Ꮺ": "W", "Ꮻ": "W", "Ꮾ": "V", "Ᏸ": "B",
+    "Ᏻ": "G", "Ᏼ": "B",
+}
+
+
+def fold_confusables(symbol: str) -> str:
+    """Reduce a symbol to the ASCII it is trying to look like.
+
+    >>> fold_confusables("ՍЅᎠТ")
+    'USDT'
+    >>> fold_confusables("USDC")
+    'USDC'
+    """
+    # NFKC first, which folds fullwidth and mathematical variants on its own.
+    normalised = unicodedata.normalize("NFKC", symbol)
+    return "".join(_CONFUSABLES.get(ch, ch) for ch in normalised)
+
+
+def impersonates(symbol: str, targets: frozenset[str] = IMPERSONATION_TARGETS) -> str | None:
+    """The trusted ticker ``symbol`` is dressed up as, if any.
+
+    Only non-ASCII symbols can impersonate: a token legitimately called USDC is
+    spelled in ASCII and is not the attack.
+
+    >>> impersonates("ՍЅᎠТ")
+    'USDT'
+    >>> impersonates("USDT") is None
+    True
+    >>> impersonates("Ethereum") is None
+    True
+    """
+    if symbol.isascii():
+        return None
+    folded = fold_confusables(symbol).upper().strip()
+    return folded if folded in targets else None
+
+
+def usd_per_trade(pool: Pool) -> float:
+    """Average dollars moved per trade over 24 hours, or 0 when unknowable.
+
+    >>> from cascade.types import Pool, Token
+    >>> t = lambda s: Token(address=s, symbol=s)
+    >>> p = Pool(address="p", base=t("A"), quote=t("B"), reserve_usd=1e6,
+    ...          base_price_usd=1.0, quote_price_usd=1.0,
+    ...          volume_24h_usd=954_481_001.0, tx_count_24h=16)
+    >>> round(usd_per_trade(p))
+    59655063
+    """
+    if pool.tx_count_24h <= 0:
+        return 0.0
+    return pool.volume_24h_usd / pool.tx_count_24h
+
+
+@dataclass(slots=True)
+class Screening:
+    """What the screen kept, what it dropped, and on what grounds."""
+
+    kept: list[Pool] = field(default_factory=list)
+    rejected: list[tuple[Pool, str]] = field(default_factory=list)
+
+    @property
+    def rejected_tvl(self) -> float:
+        """Claimed TVL that did not survive -- the size of the lie avoided."""
+        return sum(p.reserve_usd for p, _ in self.rejected)
+
+    def reasons(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for _, reason in self.rejected:
+            counts[reason] = counts.get(reason, 0) + 1
+        return counts
+
+    def describe(self) -> str:
+        if not self.rejected:
+            return f"{len(self.kept)} pools, none screened out"
+        parts = ", ".join(f"{n} {r}" for r, n in sorted(self.reasons().items()))
+        return (
+            f"{len(self.kept)} pools kept; {len(self.rejected)} screened out "
+            f"({parts}) carrying ${self.rejected_tvl:,.0f} of claimed TVL"
+        )
+
+
+def screen_pools(
+    pools: list[Pool],
+    *,
+    max_usd_per_trade: float = MAX_USD_PER_TRADE,
+    min_trades_to_judge: int = MIN_TRADES_TO_JUDGE,
+) -> Screening:
+    """Drop pools whose own reported numbers contradict each other.
+
+    Every rejection is recorded with its reason rather than filtered silently,
+    because dropping a real venue biases the graph just as surely as keeping a
+    fake one, and a reader should be able to audit either direction.
+
+    >>> from cascade.types import Pool, Token
+    >>> t = lambda s: Token(address=s, symbol=s)
+    >>> real = Pool(address="r", base=t("SOL"), quote=t("USDC"), reserve_usd=14_874_673,
+    ...             base_price_usd=200.0, quote_price_usd=1.0,
+    ...             volume_24h_usd=75_306_578.0, tx_count_24h=78_014)
+    >>> fake = Pool(address="f", base=t("ՍЅᎠТ"), quote=t("ՍЅᎠТ"), reserve_usd=1_119_813_052,
+    ...             base_price_usd=0.99, quote_price_usd=0.99,
+    ...             volume_24h_usd=954_481_001.0, tx_count_24h=16)
+    >>> s = screen_pools([real, fake])
+    >>> [p.base.symbol for p in s.kept]
+    ['SOL']
+    >>> s.reasons()
+    {'impersonated symbol': 1}
+    """
+    out = Screening()
+    for pool in pools:
+        target = impersonates(pool.base.symbol) or impersonates(pool.quote.symbol)
+        if target is not None:
+            out.rejected.append((pool, "impersonated symbol"))
+            continue
+
+        per_trade = usd_per_trade(pool)
+        if pool.tx_count_24h >= min_trades_to_judge and per_trade > max_usd_per_trade:
+            out.rejected.append((pool, "implausible trade size"))
+            continue
+
+        out.kept.append(pool)
+    return out

@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from cascade.data.coingecko import CoinGeckoClient
+from cascade.data.credibility import Screening, screen_pools
 from cascade.data.parse import parse_pools, token_index
 from cascade.graph.model import TokenGraph
 from cascade.types import SOL_MINT, STABLE_MINTS, Pool, Token
@@ -104,6 +105,10 @@ class DiscoveryReport:
     pages_fetched: int = 0
     pages_empty: int = 0
     duplicates_dropped: int = 0
+    screening: Screening | None = None
+    """Pools dropped for claiming numbers that contradict themselves. Part of
+    the report because a graph is only as trustworthy as what was let into it."""
+
     frontier_tokens: int = 0
     """Tokens that appear as a counterparty but whose own pools were never
     fetched. These look less anchored than they are, so contagion through them is
@@ -120,6 +125,10 @@ class DiscoveryReport:
             "pages_empty": self.pages_empty,
             "duplicates_dropped": self.duplicates_dropped,
             "frontier_tokens": self.frontier_tokens,
+            "screened_out": len(self.screening.rejected) if self.screening else 0,
+            "screened_tvl": (
+                round(self.screening.rejected_tvl) if self.screening else 0
+            ),
             "errors": self.errors[:5],
         }
 
@@ -368,7 +377,11 @@ async def build_graph(
             pools.setdefault(pool.address, pool)
         report.frontier_tokens = len(known - seeds)
 
-    report.pools = list(pools.values())
+    # Screen before assembling, not after. A fake pool that reaches the graph
+    # is already setting arbitrage depth and anchoring prices, and no amount of
+    # downstream care undoes that.
+    report.screening = screen_pools(list(pools.values()))
+    report.pools = report.screening.kept
     report.requests = client.request_count
 
     graph = TokenGraph.from_pools(report.pools)

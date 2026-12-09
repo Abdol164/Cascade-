@@ -13,6 +13,31 @@ from cascade.sim import transmission as tx
 from cascade.types import Pool, Token
 
 
+@pytest.fixture(autouse=True)
+def hermetic_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every test against a keyless, offline configuration.
+
+    Without this the suite reads whatever ``.env`` the developer happens to
+    have. That is not a theoretical problem: adding a real CoinGecko key made
+    two CLI tests fail, because the commands they exercise take the degraded
+    path only when no key is present -- and one of them would have started
+    making live network calls from the test run.
+
+    A test whose result depends on an untracked file is not a test. Settings
+    are read once behind an ``lru_cache``, so the cache is cleared on the way
+    in and on the way out, leaving the developer's own configuration intact
+    for anything that runs after pytest.
+    """
+    from cascade.config import settings
+
+    monkeypatch.setenv("COINGECKO_API_KEY", "")
+    monkeypatch.setenv("COINGECKO_PLAN", "pro")
+    monkeypatch.setenv("CASCADE_OFFLINE", "true")
+    settings.cache_clear()
+    yield
+    settings.cache_clear()
+
+
 @pytest.fixture(scope="session")
 def params() -> CurveParams:
     return CurveParams()
