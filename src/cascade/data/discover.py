@@ -9,20 +9,43 @@ chain with millions of pools, is not a graph. It is also precisely the wrong few
 hundred: the deepest pools on Solana are the majors, and the tokens that actually
 cascade are in the thin tail the first pages never reach.
 
-The fix is to stop asking for one ordered list and instead **partition the TVL
-axis**. ``reserve_in_usd_min`` and ``reserve_in_usd_max`` turn a single
-unreachable ranking into many short, independently reachable ones:
+The fix is to stop asking for one ordered list and instead **partition a
+numeric axis**, turning a single unreachable ranking into many short,
+independently reachable ones. Buckets are spaced geometrically, because both
+candidate axes are roughly log-uniform, which keeps each bucket's page count in
+the same ballpark instead of leaving one overflowing and the next empty. The
+sweep runs buckets concurrently, bounded by a semaphore, so wall-clock time is
+set by the rate limiter rather than by latency.
 
-* bucket ``[$50M, ∞)`` -- a handful of pools, one page,
-* bucket ``[$20M, $50M)`` -- one or two pages,
-* ...
-* bucket ``[$5k, $10k)`` -- thousands of pools, of which the sweep takes the
-  busiest pages.
+Which axis: volume, not TVL
+---------------------------
+The obvious axis is TVL, and it is the wrong one. ``reserve_in_usd`` is not a
+measurement, it is a *valuation* -- the pool's token balances priced at
+whatever the market says those tokens are worth, and on a permissionless chain
+anyone can mint a token, pool it against a little real USDC and price it
+absurdly. Sorting Solana's megafilter by reserve descending on 2026-12-09
+returned ``BTC/SOL`` on Orca claiming $42 trillion against zero trades in 24
+hours.
 
-Buckets are spaced geometrically because pool TVL is roughly log-uniform, which
-keeps each bucket's page count in the same ballpark instead of leaving one bucket
-overflowing and the next empty. The sweep runs buckets concurrently, bounded by a
-semaphore, so wall-clock time is set by the rate limiter rather than by latency.
+Screening one 200-pool live sample both ways:
+
+================================  ======  =============
+ordering                          kept    screened out
+================================  ======  =============
+``reserve_in_usd_desc``                4            196
+``h24_volume_usd_desc``              199              1
+================================  ======  =============
+
+Partitioning TVL samples a population that is ~98% fabricated. Realised volume
+cannot be conjured the same way: it is a count of trades that happened, and
+inflating it means paying fees to trade against yourself. So the sweep
+partitions ``h24_volume_usd`` and treats TVL as a secondary filter --
+:mod:`cascade.data.credibility` then catches what is left.
+
+This also happens to select for what the model needs. Contagion travels through
+pools that *arbitrageurs actually use*; a deep pool nobody trades transmits
+nothing, so ranking by activity is closer to ranking by relevance than ranking
+by claimed depth ever was.
 
 Two further passes matter as much as the sweep:
 
@@ -60,35 +83,63 @@ __all__ = [
     "discover_pools",
     "estimate_external_anchors",
     "expand_tokens",
+    "geometric_buckets",
     "tvl_buckets",
+    "volume_buckets",
 ]
 
 
-def tvl_buckets(
-    min_tvl: float = 5_000.0, max_tvl: float = 1e9, per_decade: int = 3
+def geometric_buckets(
+    low: float, high: float, per_decade: int = 3
 ) -> list[tuple[float, float | None]]:
-    """Geometric ``(min, max)`` TVL bands covering ``[min_tvl, max_tvl]``.
+    """Geometric ``(min, max)`` bands covering ``[low, high]``, largest first.
 
-    The top band is left open-ended so the deepest pools are never excluded by an
-    upper bound that guesses too low.
+    The top band is left open-ended so the largest pools are never excluded by
+    an upper bound that guesses too low.
 
-    >>> bands = tvl_buckets(1e4, 1e7, per_decade=1)
+    >>> bands = geometric_buckets(1e4, 1e7, per_decade=1)
     >>> [(f"{lo:.0e}", None if hi is None else f"{hi:.0e}") for lo, hi in bands]
     [('1e+06', None), ('1e+05', '1e+06'), ('1e+04', '1e+05')]
-    >>> tvl_buckets(1e4, 1e7, per_decade=1)[0][1] is None
+    >>> geometric_buckets(1e4, 1e7, per_decade=1)[0][1] is None
     True
     """
-    if min_tvl <= 0 or max_tvl <= min_tvl:
-        return [(max(min_tvl, 0.0), None)]
-    decades = np.log10(max_tvl / min_tvl)
+    if low <= 0 or high <= low:
+        return [(max(low, 0.0), None)]
+    decades = np.log10(high / low)
     steps = max(1, int(round(decades * per_decade)))
-    edges = np.logspace(np.log10(min_tvl), np.log10(max_tvl), steps + 1)
+    edges = np.logspace(np.log10(low), np.log10(high), steps + 1)
     bands: list[tuple[float, float | None]] = []
     for i in range(len(edges) - 1, 0, -1):
         lo = float(edges[i - 1])
         hi = None if i == len(edges) - 1 else float(edges[i])
         bands.append((lo, hi))
     return bands
+
+
+def volume_buckets(
+    min_volume: float = 5_000.0, max_volume: float = 1e8, per_decade: int = 3
+) -> list[tuple[float, float | None]]:
+    """Bands over 24h volume -- the axis the sweep actually partitions.
+
+    >>> volume_buckets(1e4, 1e7, per_decade=1)[0][1] is None
+    True
+    """
+    return geometric_buckets(min_volume, max_volume, per_decade)
+
+
+def tvl_buckets(
+    min_tvl: float = 5_000.0, max_tvl: float = 1e9, per_decade: int = 3
+) -> list[tuple[float, float | None]]:
+    """Bands over claimed TVL.
+
+    Retained because the TVL axis is still the right one wherever reserves are
+    trustworthy -- a snapshot, a fixture, a permissioned venue. It is no longer
+    what :func:`discover_pools` sweeps on live data; see the module docstring.
+
+    >>> tvl_buckets(1e4, 1e7, per_decade=1)[0][1] is None
+    True
+    """
+    return geometric_buckets(min_tvl, max_tvl, per_decade)
 
 
 @dataclass(slots=True)
@@ -105,6 +156,10 @@ class DiscoveryReport:
     pages_fetched: int = 0
     pages_empty: int = 0
     duplicates_dropped: int = 0
+    tokens_capped: int | None = None
+    """Token budget applied, if any. A capped graph understates contagion into
+    the tail that was cut, so the number is reported rather than assumed."""
+
     screening: Screening | None = None
     """Pools dropped for claiming numbers that contradict themselves. Part of
     the report because a graph is only as trustworthy as what was let into it."""
@@ -125,6 +180,7 @@ class DiscoveryReport:
             "pages_empty": self.pages_empty,
             "duplicates_dropped": self.duplicates_dropped,
             "frontier_tokens": self.frontier_tokens,
+            "tokens_capped": self.tokens_capped,
             "screened_out": len(self.screening.rejected) if self.screening else 0,
             "screened_tvl": (
                 round(self.screening.rejected_tvl) if self.screening else 0
@@ -140,7 +196,7 @@ async def _sweep_bucket(
     *,
     network: str,
     page_cap: int,
-    min_volume: float | None,
+    min_tvl: float | None,
     sort: str,
     seen_tokens: dict[str, Token],
     report: DiscoveryReport,
@@ -153,9 +209,9 @@ async def _sweep_bucket(
                 networks=network,
                 page=page,
                 sort=sort,
-                reserve_in_usd_min=lo,
-                reserve_in_usd_max=hi,
-                h24_volume_usd_min=min_volume,
+                h24_volume_usd_min=lo,
+                h24_volume_usd_max=hi,
+                reserve_in_usd_min=min_tvl,
             )
         except Exception as exc:  # a dead bucket must not kill the sweep
             report.errors.append(f"bucket[{lo:.0f},{hi}] page {page}: {exc}")
@@ -180,20 +236,24 @@ async def discover_pools(
     client: CoinGeckoClient,
     *,
     network: str = "solana",
-    min_tvl: float = 10_000.0,
-    max_tvl: float = 1e9,
+    min_volume: float = 5_000.0,
+    max_volume: float = 1e8,
     per_decade: int = 3,
     page_cap: int = 10,
-    min_volume: float | None = 1_000.0,
-    sort: str = "reserve_in_usd_desc",
+    min_tvl: float | None = 5_000.0,
+    sort: str = "h24_volume_usd_desc",
     concurrency: int = 4,
 ) -> DiscoveryReport:
-    """Sweep the TVL axis in buckets and collect every pool found.
+    """Sweep the 24h-volume axis in buckets and collect every pool found.
 
-    ``min_volume`` filters out pools with no trading at all. They are real edges
-    but dead ones: :func:`cascade.amm.base.turnover_efficiency` would discount
-    them to nearly zero depth anyway, so fetching them spends requests to learn
-    nothing.
+    ``min_volume`` is the floor of the lowest band, so it sets how far into the
+    quiet tail the sweep reaches. Pools below it trade so little that
+    :func:`cascade.amm.base.turnover_efficiency` would discount them to nearly
+    zero depth anyway -- fetching them spends requests to learn nothing.
+
+    ``min_tvl`` is now the *secondary* filter: a pool can be busy and still too
+    thin to matter. It is deliberately low, because the whole point of the
+    sweep is to reach the thin tail where contagion lives.
     """
     report = DiscoveryReport()
     sink: dict[str, Pool] = {}
@@ -201,7 +261,7 @@ async def discover_pools(
     lock = asyncio.Lock()
     gate = asyncio.Semaphore(max(1, concurrency))
 
-    bands = tvl_buckets(min_tvl, max_tvl, per_decade)
+    bands = volume_buckets(min_volume, max_volume, per_decade)
     report.buckets_swept = len(bands)
 
     async def run(lo: float, hi: float | None) -> None:
@@ -212,7 +272,7 @@ async def discover_pools(
                 hi,
                 network=network,
                 page_cap=page_cap,
-                min_volume=min_volume,
+                min_tvl=min_tvl,
                 sort=sort,
                 seen_tokens=seen_tokens,
                 report=report,
@@ -321,18 +381,61 @@ def estimate_external_anchors(
     return out
 
 
+def _cap_tokens(pools: list[Pool], budget: int, *, keep: set[str]) -> list[Pool]:
+    """Keep the ``budget`` most-traded tokens, plus everything in ``keep``.
+
+    A live sweep returns more tokens than a force-directed graph can usefully
+    draw, and past a few hundred nodes the picture stops being readable, which
+    costs more than the tail it adds. The budget is spent on tokens by total
+    24h volume across their pools -- the same axis the sweep partitions, so the
+    cap is a continuation of the sampling rule rather than a second, different
+    opinion about what matters.
+
+    Seeds (SOL, the stablecoins, the portfolio) are exempt: cutting the hub or
+    a held position to save a node would be absurd.
+
+    >>> from cascade.types import Pool, Token
+    >>> t = lambda s: Token(address=s, symbol=s)
+    >>> mk = lambda b, q, v: Pool(address=f"{b}{q}", base=t(b), quote=t(q),
+    ...     reserve_usd=1e6, base_price_usd=1.0, quote_price_usd=1.0,
+    ...     volume_24h_usd=v, tx_count_24h=500)
+    >>> pools = [mk("BIG", "SOL", 1e7), mk("MID", "SOL", 1e5), mk("TINY", "SOL", 1e2)]
+    >>> kept = _cap_tokens(pools, 2, keep={"SOL"})
+    >>> sorted({p.base.symbol for p in kept})
+    ['BIG', 'MID']
+    """
+    volume: dict[str, float] = {}
+    for pool in pools:
+        for addr in (pool.base.address, pool.quote.address):
+            volume[addr] = volume.get(addr, 0.0) + pool.volume_24h_usd
+
+    ranked = sorted(volume, key=lambda a: -volume[a])
+    allowed = set(keep)
+    for addr in ranked:
+        if len(allowed - keep) >= budget:
+            break
+        allowed.add(addr)
+
+    # An edge survives only if both of its ends do; a pool with one end cut is
+    # not a half-edge, it is a pool the graph cannot price.
+    return [
+        p for p in pools if p.base.address in allowed and p.quote.address in allowed
+    ]
+
+
 async def build_graph(
     client: CoinGeckoClient,
     *,
     network: str = "solana",
-    min_tvl: float = 10_000.0,
-    max_tvl: float = 1e9,
+    min_volume: float = 5_000.0,
+    max_volume: float = 1e8,
     per_decade: int = 3,
     page_cap: int = 10,
-    min_volume: float | None = 1_000.0,
+    min_tvl: float | None = 5_000.0,
     portfolio_mints: Sequence[str] = (),
     close_frontier: bool = True,
     anchor_strength: float = 1.0,
+    max_tokens: int | None = None,
 ) -> tuple[TokenGraph, DiscoveryReport]:
     """Sweep, expand around held positions, close the frontier, assemble.
 
@@ -343,11 +446,11 @@ async def build_graph(
     report = await discover_pools(
         client,
         network=network,
-        min_tvl=min_tvl,
-        max_tvl=max_tvl,
+        min_volume=min_volume,
+        max_volume=max_volume,
         per_decade=per_decade,
         page_cap=page_cap,
-        min_volume=min_volume,
+        min_tvl=min_tvl,
     )
     pools: dict[str, Pool] = {p.address: p for p in report.pools}
 
@@ -382,6 +485,11 @@ async def build_graph(
     # downstream care undoes that.
     report.screening = screen_pools(list(pools.values()))
     report.pools = report.screening.kept
+
+    if max_tokens is not None:
+        report.pools = _cap_tokens(report.pools, max_tokens, keep=set(seeds))
+        report.tokens_capped = max_tokens
+
     report.requests = client.request_count
 
     graph = TokenGraph.from_pools(report.pools)

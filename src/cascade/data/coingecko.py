@@ -175,6 +175,7 @@ class CoinGeckoClient:
         reserve_in_usd_min: float | None = None,
         reserve_in_usd_max: float | None = None,
         h24_volume_usd_min: float | None = None,
+        h24_volume_usd_max: float | None = None,
         dexes: str | None = None,
         include: str = "base_token,quote_token,dex,network",
     ) -> dict[str, Any]:
@@ -192,6 +193,7 @@ class CoinGeckoClient:
                 "reserve_in_usd_min": reserve_in_usd_min,
                 "reserve_in_usd_max": reserve_in_usd_max,
                 "h24_volume_usd_min": h24_volume_usd_min,
+                "h24_volume_usd_max": h24_volume_usd_max,
                 "dexes": dexes,
                 "include": include,
             },
