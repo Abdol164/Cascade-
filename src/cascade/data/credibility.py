@@ -46,6 +46,35 @@ MAX_USD_PER_TRADE = 250_000.0
 # and by the liquidity model instead.
 MIN_TRADES_TO_JUDGE = 10
 
+# Reserves are reported in USD, which means they are reported at *somebody's*
+# price. Mint a token, pool it against a little real USDC, and set the price so
+# the token's notional value is astronomic: reserve_in_usd then reads in the
+# trillions. Sorting Solana's megafilter by reserve descending on 2026-12-09
+# returned BTC/SOL on Orca claiming $42 trillion with zero trades in 24 hours,
+# and 98 of 196 sampled pools above $1M had no trades at all, between them
+# claiming $53 trillion -- against a real Solana DEX TVL in the single-digit
+# billions.
+#
+# The test that separates them is turnover, and it is not only a fraud test.
+# A pool nothing trades through conducts no arbitrage, so it transmits no
+# shock. Depth that never moves is not depth, and entering it in the graph as
+# a conduit is wrong whether or not its reserves are honest.
+#
+# Measured over active Solana pools (TVL > $100k, at least 50 trades), turnover
+# ran p50 7.6x, p25 1.85x, p10 0.33x daily. Every sampled pool below 0.01x was
+# a fabricated-price pool claiming hundreds of millions or more; the lowest
+# genuine one was PYUSD/USDC at 0.327x. The threshold sits in the gap: 3x above
+# the worst fake seen and 16x below the quietest real pool.
+MIN_TURNOVER = 0.02
+
+#: Only applied above this claimed size. Small quiet pools are the business of
+#: the discovery TVL floor, not of a fraud screen.
+TURNOVER_TVL_FLOOR = 1_000_000.0
+
+#: Above this, a pool with no trades at all in 24 hours is not a venue the
+#: model should route contagion through.
+IDLE_TVL_FLOOR = 250_000.0
+
 #: Symbols worth impersonating. A homoglyph attack only pays off against a
 #: ticker people already trust.
 IMPERSONATION_TARGETS = frozenset(
@@ -156,6 +185,9 @@ def screen_pools(
     *,
     max_usd_per_trade: float = MAX_USD_PER_TRADE,
     min_trades_to_judge: int = MIN_TRADES_TO_JUDGE,
+    min_turnover: float = MIN_TURNOVER,
+    turnover_tvl_floor: float = TURNOVER_TVL_FLOOR,
+    idle_tvl_floor: float = IDLE_TVL_FLOOR,
 ) -> Screening:
     """Drop pools whose own reported numbers contradict each other.
 
@@ -176,6 +208,16 @@ def screen_pools(
     ['SOL']
     >>> s.reasons()
     {'impersonated symbol': 1}
+
+    A fabricated-price pool needs no homoglyph and may trade a little; it is
+    caught by having almost no turnover against an enormous claimed reserve.
+
+    >>> ghost = Pool(address="g", base=t("MONERO"), quote=t("SOL"),
+    ...              reserve_usd=1_968_377_496.0, base_price_usd=1.0,
+    ...              quote_price_usd=1.0, volume_24h_usd=3_176_902.0,
+    ...              tx_count_24h=186)
+    >>> screen_pools([ghost]).reasons()
+    {'idle capital': 1}
     """
     out = Screening()
     for pool in pools:
@@ -187,6 +229,14 @@ def screen_pools(
         per_trade = usd_per_trade(pool)
         if pool.tx_count_24h >= min_trades_to_judge and per_trade > max_usd_per_trade:
             out.rejected.append((pool, "implausible trade size"))
+            continue
+
+        if pool.reserve_usd > idle_tvl_floor and pool.tx_count_24h == 0:
+            out.rejected.append((pool, "no trades"))
+            continue
+
+        if pool.reserve_usd > turnover_tvl_floor and pool.turnover() < min_turnover:
+            out.rejected.append((pool, "idle capital"))
             continue
 
         out.kept.append(pool)

@@ -131,3 +131,68 @@ def test_screening_keeps_the_forgery_out_of_the_graph(pool_factory, tok):
 
     screened = TokenGraph.from_pools(screen_pools([real, fake]).kept)
     assert max(p.reserve_usd for p in screened.pools) == pytest.approx(14_874_673.0)
+
+
+class TestFabricatedReserves:
+    """Reserves are reported at somebody's price, and anyone can set a price.
+
+    All figures below are from Solana's megafilter on 2026-12-09, sorted by
+    reserve descending -- the sort the project's bucketed discovery relies on.
+    """
+
+    def test_a_pool_nothing_trades_through_is_not_a_conduit(self, pool_factory):
+        # BTC/SOL on Orca, claiming $42 trillion, zero trades in 24 hours.
+        # Even granting the reserves, a pool with no trading conducts no
+        # arbitrage and transmits no shock.
+        ghost = pool_factory(
+            "BTC", "SOL", 42_154_981_818_706.0, volume_24h_usd=0.0, tx_count_24h=0
+        )
+        screening = screen_pools([ghost])
+        assert screening.kept == []
+        assert screening.reasons() == {"no trades": 1}
+
+    def test_fabricated_price_pools_are_caught_by_turnover(self, pool_factory):
+        # These trade a little, so trade count alone does not expose them;
+        # what gives them away is billions in claimed reserve turning over
+        # a fraction of a percent per day.
+        for symbol, tvl, vol, tx in [
+            ("MONERO", 1_968_377_496.0, 3_176_902.0, 186),
+            ("STELLAR", 1_810_331_370.0, 3_611_335.0, 570),
+            ("MONERO", 790_651_550.0, 5_121_113.0, 474),
+        ]:
+            pool = pool_factory(symbol, "USDC", tvl, volume_24h_usd=vol, tx_count_24h=tx)
+            assert screen_pools([pool]).reasons() == {"idle capital": 1}, symbol
+
+    def test_the_quietest_genuine_pool_survives(self, pool_factory):
+        # PYUSD/USDC was the lowest-turnover pool in the sample that is
+        # unambiguously real, at 0.327x daily. The threshold must leave it
+        # comfortable room.
+        pyusd = pool_factory(
+            "PYUSD", "USDC", 15_798_129.0, volume_24h_usd=5_172_975.0, tx_count_24h=1_723
+        )
+        assert screen_pools([pyusd]).kept == [pyusd]
+
+    def test_busy_majors_are_untouched(self, pool_factory):
+        pools = [
+            pool_factory("SOL", "USDC", 14_874_673.0,
+                         volume_24h_usd=75_306_578.0, tx_count_24h=78_014),
+            pool_factory("cbBTC", "WBTC", 1_031_737.0,
+                         volume_24h_usd=7_947_341.0, tx_count_24h=49_618),
+            pool_factory("ZEC", "USDC", 3_112_274.0,
+                         volume_24h_usd=5_853_146.0, tx_count_24h=20_716),
+        ]
+        assert screen_pools(pools).rejected == []
+
+    def test_a_small_quiet_pool_is_left_to_the_tvl_floor(self, pool_factory):
+        # Below the idle floor the fraud screen stays out of it: whether a
+        # $120k pool belongs in the graph is a discovery question.
+        small = pool_factory("TINY", "SOL", 120_000.0, volume_24h_usd=0.0, tx_count_24h=0)
+        assert screen_pools([small]).kept == [small]
+
+    def test_turnover_threshold_sits_inside_the_observed_gap(self):
+        from cascade.data.credibility import MIN_TURNOVER
+
+        worst_fake, quietest_real = 0.0065, 0.327
+        assert worst_fake < MIN_TURNOVER < quietest_real
+        assert MIN_TURNOVER / worst_fake > 2.5
+        assert quietest_real / MIN_TURNOVER > 10

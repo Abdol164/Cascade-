@@ -350,6 +350,45 @@ so an unusual venue has a wide margin, and still 238× below the forgery. Pools
 with fewer than ten trades are not judged on the ratio at all, since a genuinely
 new pool can show one large first fill.
 
+### Reserves are reported at somebody's price
+
+The homoglyph was the visible problem. The larger one is that `reserve_in_usd`
+is a *valuation*, and anyone can set it: mint a token, pool it against a little
+real USDC, price it absurdly, and the reserve reads in the trillions. Sorting
+Solana's megafilter by reserve descending returned `BTC/SOL` on Orca claiming
+**$42 trillion** with zero trades, and in a 200-pool sample above $1M, 98 pools
+had no trades at all, between them claiming **$53 trillion** — against a real
+Solana DEX TVL in the single-digit billions.
+
+Turnover separates them, and it is not only a fraud test: **a pool nothing
+trades through conducts no arbitrage, so it transmits no shock.** Depth that
+never moves is not depth, and entering it as a conduit is wrong whether or not
+its reserves are honest. Over active pools (TVL > $100k, ≥ 50 trades) turnover
+ran p50 7.6×, p25 1.85×, p10 0.33× daily. Every sampled pool below 0.01× was a
+fabricated-price pool claiming hundreds of millions; the quietest genuine one
+was PYUSD/USDC at 0.327×. `MIN_TURNOVER` sits at 0.02 — in the gap, 3× above
+the worst fake and 16× below the quietest real pool.
+
+### What this implies for discovery
+
+Screening the same 200-pool sample two ways is the uncomfortable result:
+
+| Megafilter ordering | kept | screened out |
+|---|---|---|
+| `reserve_in_usd_desc` | **4** | **196** (98 no trades, 94 idle capital, 4 other) |
+| `h24_volume_usd_desc` | **199** | 1 |
+
+Discovery ordered by claimed TVL samples a population that is ~98% fabricated;
+discovery ordered by realised volume samples one that is almost entirely real.
+The bucketed TVL sweep below was designed against the fixture, where reserves
+are honest by construction. On live Solana it is the wrong axis, and the screen
+is doing work that the sampling strategy should not have required.
+
+Honest limitation: the screen reliably removes the catastrophic cases, but
+residual price-inflated pools in the tens of millions do survive it — the
+volume-sorted sample still contains entries at 0.05× turnover. The structural
+fix is to sample by activity, not to keep tightening a filter.
+
 Rejections are recorded with their reason and surfaced by `cascade graph --live`,
 never filtered silently: dropping a real venue biases the graph just as surely as
 keeping a fake one, so both directions stay auditable.
