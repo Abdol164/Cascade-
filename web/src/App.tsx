@@ -238,6 +238,17 @@ export default function App() {
     ? source.graph.nodes.find((n) => n.id === worst.id)?.symbol
     : undefined;
 
+  // On a live graph hundreds of tokens land on exactly the shock, because they
+  // are SOL with extra steps. Naming one of them "the worst" is a coin toss
+  // between equals and reads as a finding about that ticker. The finding is
+  // the count: how much of the market moved as one asset.
+  const asHardAsSol = scenario
+    ? scenario.nodes.filter(
+        (n) => n.id !== source.graph.sol_id && n.pct <= effectiveSolPct + 0.05,
+      ).length
+    : 0;
+  const tied = worst !== undefined && asHardAsSol > 1;
+
   return (
     <div className="app" onPointerMove={(e) => setPointer({ x: e.clientX, y: e.clientY })}>
       <header className="topbar">
@@ -351,9 +362,19 @@ export default function App() {
               tone={portfolio && portfolio.effective_bets < 2.5 ? "warn" : "neutral"}
             />
             <StatTile
-              label="Worst token"
-              value={worst ? `${worst.pct.toFixed(1)}%` : "—"}
-              sub={worstSymbol}
+              label={tied ? "Fell as hard as SOL" : "Worst token"}
+              value={
+                tied
+                  ? String(asHardAsSol)
+                  : worst
+                    ? `${worst.pct.toFixed(1)}%`
+                    : "—"
+              }
+              sub={
+                tied
+                  ? `tokens at ${effectiveSolPct.toFixed(0)}% or worse`
+                  : worstSymbol
+              }
               tone="down"
             />
             <StatTile

@@ -158,8 +158,8 @@ export default function TrapdoorChart({ trapdoor, current, ramps }: Props) {
         </g>
 
         <text
-          x={xOf(last.sol_pct) - 4}
-          y={yOf(last.pct) + 12}
+          x={xOf(last.sol_pct) - 6}
+          y={yOf(last.pct) - 8}
           textAnchor="end"
           fill={ramps.ink}
           fontSize={10}
@@ -169,7 +169,7 @@ export default function TrapdoorChart({ trapdoor, current, ramps }: Props) {
         </text>
         <text
           x={xOf(last.sol_pct) - 4}
-          y={yOf(last.linear_pct) - 7}
+          y={yOf(last.linear_pct) + 14}
           textAnchor="end"
           fill={ramps.inkDim}
           fontSize={10}
