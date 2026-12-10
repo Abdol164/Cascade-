@@ -135,6 +135,7 @@ def _build(*, live: bool | None = None, max_tokens: int = 400) -> EngineState:
 
 _STATE: EngineState | None = None
 _BUILD_LOCK = threading.Lock()
+_BUILD_ERROR: str | None = None
 
 
 def engine(
@@ -151,6 +152,75 @@ def engine(
         if _STATE is None or rebuild:
             _STATE = _build(live=live, max_tokens=max_tokens)
         return _STATE
+
+
+def current() -> EngineState | None:
+    """Whatever is loaded right now, without building anything.
+
+    A live sweep is minutes of paged requests, so a health check that called
+    :func:`engine` would hang the first probe and get the server killed before
+    it ever came up.
+    """
+    return _STATE
+
+
+def status() -> dict[str, object]:
+    """Liveness without side effects: is a graph loaded, and how old is it."""
+    state = _STATE
+    return {
+        "ready": state is not None,
+        "source": state.source if state else None,
+        "tokens": state.graph.n_tokens if state else 0,
+        "pools": len(state.graph.pools) if state else 0,
+        "age_seconds": round(time.time() - state.built_at, 1) if state else None,
+        "last_error": _BUILD_ERROR,
+    }
+
+
+def warm(*, live: bool | None = None, max_tokens: int = 400) -> threading.Thread:
+    """Build the graph off the request path, so the port opens immediately.
+
+    Returns the thread rather than joining it: the server should accept
+    connections while the sweep runs, and the front end already falls back to
+    the pre-solved bundle for as long as the engine says it is not ready.
+    """
+
+    def run() -> None:
+        global _BUILD_ERROR
+        try:
+            engine(live=live, max_tokens=max_tokens)
+            _BUILD_ERROR = None
+        except Exception as exc:  # noqa: BLE001 - reported, never raised into the loop
+            _BUILD_ERROR = f"{type(exc).__name__}: {exc}"
+
+    thread = threading.Thread(target=run, name="cascade-warm", daemon=True)
+    thread.start()
+    return thread
+
+
+def refresh_forever(
+    interval_seconds: float, *, live: bool | None = None, max_tokens: int = 400
+) -> threading.Thread:
+    """Rebuild the graph on a timer, so "live" keeps meaning live.
+
+    A rebuild swaps the singleton only once the new graph is complete, and a
+    failed sweep leaves the old one serving: stale data beats no data, and the
+    age is reported either way so a reader can tell which they are looking at.
+    """
+
+    def run() -> None:
+        global _BUILD_ERROR
+        while True:
+            time.sleep(interval_seconds)
+            try:
+                engine(rebuild=True, live=live, max_tokens=max_tokens)
+                _BUILD_ERROR = None
+            except Exception as exc:  # noqa: BLE001
+                _BUILD_ERROR = f"{type(exc).__name__}: {exc}"
+
+    thread = threading.Thread(target=run, name="cascade-refresh", daemon=True)
+    thread.start()
+    return thread
 
 
 def default_positions(state: EngineState | None = None) -> dict[str, float]:

@@ -7,7 +7,10 @@ hosting without a Python runtime.
 
 from __future__ import annotations
 
+import os
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -19,23 +22,69 @@ from fastapi.staticfiles import StaticFiles
 
 from cascade.amm import registry as amm
 from cascade.api import schemas as S
-from cascade.api.state import EngineState, default_positions, engine, token_role
+from cascade.api.state import (
+    EngineState,
+    current,
+    default_positions,
+    refresh_forever,
+    status,
+    token_role,
+    warm,
+)
 from cascade.config import settings
 from cascade.portfolio.stress import Position, stress_test
 from cascade.sim import transmission as tx
 from cascade.sim.cascade import CascadeResult, shock_from_pct, simulate
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Open the port first, build the graph second.
+
+    A live sweep is minutes of paged requests. Building it before binding would
+    fail every health check and get the container killed before it served
+    anything, so the build runs in a background thread and the routes answer
+    503 until it lands -- which the front end already handles by falling back
+    to the pre-solved bundle.
+    """
+    if os.environ.get("CASCADE_WARM", "1") != "0":
+        warm()
+        every = float(os.environ.get("CASCADE_REFRESH_SECONDS", "0") or 0)
+        if every > 0:
+            refresh_forever(every)
+    yield
+
+
 app = FastAPI(
     title="Cascade",
     summary="Cross-token contagion over Solana liquidity",
     version="0.1.0",
+    lifespan=lifespan,
 )
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"https://cascade-contagion[\w-]*\.vercel\.app",
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+def ready() -> EngineState:
+    """The loaded graph, or a 503 that tells the caller to come back.
+
+    Never builds. A request that triggered the sweep would hold a connection
+    open for minutes and time out anyway; saying "not yet" in milliseconds is
+    both honest and faster.
+    """
+    state = current()
+    if state is None:
+        raise HTTPException(
+            status_code=503,
+            detail="graph still loading",
+            headers={"Retry-After": "20"},
+        )
+    return state
 
 
 # -- payload builders -------------------------------------------------------
@@ -303,39 +352,45 @@ def meta_payload(state: EngineState) -> dict[str, Any]:
 DEFAULT_LEVELS = [-1.0, -2.5, -5.0, -10.0, -15.0, -25.0, -40.0, -60.0, -75.0]
 
 
+@app.get("/api/health")
+def get_health() -> dict[str, Any]:
+    """Always 200, with or without a graph: this is what the host polls."""
+    return status()
+
+
 @app.get("/api/meta", response_model=S.MetaOut)
 def get_meta() -> dict[str, Any]:
-    return meta_payload(engine())
+    return meta_payload(ready())
 
 
 @app.get("/api/graph", response_model=S.GraphOut)
 def get_graph() -> dict[str, Any]:
-    return graph_payload(engine())
+    return graph_payload(ready())
 
 
 @app.post("/api/scenario", response_model=S.ScenarioOut)
 def post_scenario(body: S.ScenarioIn) -> dict[str, Any]:
-    return scenario_payload(engine(), body.sol_pct, body.lp_flight)
+    return scenario_payload(ready(), body.sol_pct, body.lp_flight)
 
 
 @app.post("/api/portfolio", response_model=S.PortfolioOut)
 def post_portfolio(body: S.PortfolioIn) -> dict[str, Any]:
-    return portfolio_payload(engine(), body.sol_pct, body.lp_flight, body.positions)
+    return portfolio_payload(ready(), body.sol_pct, body.lp_flight, body.positions)
 
 
 @app.get("/api/sweep", response_model=list[S.SweepPoint])
 def get_sweep() -> list[dict]:
-    return sweep_payload(engine(), DEFAULT_LEVELS)
+    return sweep_payload(ready(), DEFAULT_LEVELS)
 
 
 @app.get("/api/trapdoor")
 def get_trapdoor() -> dict[str, Any]:
-    return trapdoor_payload(engine(), DEFAULT_LEVELS)
+    return trapdoor_payload(ready(), DEFAULT_LEVELS)
 
 
 @app.get("/api/positions")
 def get_positions() -> list[dict[str, Any]]:
-    state = engine()
+    state = ready()
     return [
         {"mint": p.mint, "usd": p.usd_value, "symbol": p.symbol}
         for p in _positions(state, [])

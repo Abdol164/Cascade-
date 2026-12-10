@@ -1,0 +1,32 @@
+# The engine, always on.
+#
+# auto_stop_machines is off and min_machines_running is 1 deliberately: a cold
+# start here is not a container boot, it is a fresh discovery sweep of Solana,
+# which is minutes. Scaling to zero would mean every visitor after a quiet hour
+# waits for that, so the machine stays up and re-sweeps on its own timer.
+app = "cascade-engine"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    path = "/api/health"
+    interval = "30s"
+    timeout = "5s"
+    # Generous, because "healthy" here means the port answers, not that the
+    # sweep has finished. /api/health is 200 from the first second and reports
+    # readiness in its body; the routes that need a graph answer 503 until
+    # there is one.
+    grace_period = "60s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

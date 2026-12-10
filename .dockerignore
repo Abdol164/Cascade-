@@ -1,0 +1,10 @@
+.env
+.env.*
+.venv
+.git
+.vercel
+data/cache
+web
+tests
+**/__pycache__
+*.pyc
