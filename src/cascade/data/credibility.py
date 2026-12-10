@@ -75,6 +75,34 @@ TURNOVER_TVL_FLOOR = 1_000_000.0
 #: model should route contagion through.
 IDLE_TVL_FLOOR = 250_000.0
 
+# Turnover alone is not enough, and the reason is interesting. Raising the
+# turnover floor far enough to drop the surviving fakes also drops real pools:
+# measured on the same sweep, RAY/SOL trades at 0.032x and PENGU/SOL at 0.070x,
+# while the fabricated MONERO/USDC claiming $111,914,152 trades at 0.033x. On
+# the turnover axis the two are indistinguishable.
+#
+# What separates them is that CoinGecko has a token id for RAY and for PENGU
+# and has none for the base asset of any of the surviving fakes. A token id is
+# evidence from outside the pool: it means the asset is tracked independently,
+# across venues, by a party with no stake in this pool's reported reserves. A
+# pool can mint its own price; it cannot mint that.
+#
+# So the claim a pool is allowed to make scales with the corroboration it has.
+# Measured over the 1,459-pool sweep of 2026-12-09, after the rules above:
+#
+#   * all 36 surviving pools over $10M with an unlisted side traded at or
+#     below 0.112x -- the largest claimed $111.9M
+#   * the largest *credibly* traded unlisted pool was RUMORS/USDC, $7,014,347
+#     at 0.70x turnover
+#   * the largest listed pool of any kind was USDG/USDC at $18,688,146
+#
+# The ceiling sits in the size gap between $7.0M and the $11.1M smallest pool
+# it rejects, and the turnover escape sits 2.7x above the busiest pool it
+# rejects. An unlisted token backed by real trading still enters the graph at
+# any size; one whose only evidence is its own reserve field does not.
+UNLISTED_TVL_CEILING = 10_000_000.0
+UNLISTED_TURNOVER = 0.3
+
 #: Symbols worth impersonating. A homoglyph attack only pays off against a
 #: ticker people already trust.
 IMPERSONATION_TARGETS = frozenset(
@@ -136,6 +164,25 @@ def impersonates(symbol: str, targets: frozenset[str] = IMPERSONATION_TARGETS) -
     return folded if folded in targets else None
 
 
+def is_listed(pool: Pool) -> bool:
+    """True when CoinGecko tracks both of the pool's tokens in their own right.
+
+    A CoinGecko token id is the one piece of evidence about a pool that does
+    not come from the pool. Both sides must have one: a forged token paired
+    against real USDC is still a forged token.
+
+    >>> from cascade.types import Pool, Token
+    >>> usdc = Token(address="E", symbol="USDC", coingecko_id="usd-coin")
+    >>> ray = Token(address="R", symbol="RAY", coingecko_id="raydium")
+    >>> new = Token(address="N", symbol="OPCAT")
+    >>> mk = lambda b: Pool(address="p", base=b, quote=usdc, reserve_usd=1.0,
+    ...                     base_price_usd=1.0, quote_price_usd=1.0)
+    >>> is_listed(mk(ray)), is_listed(mk(new))
+    (True, False)
+    """
+    return bool(pool.base.coingecko_id) and bool(pool.quote.coingecko_id)
+
+
 def usd_per_trade(pool: Pool) -> float:
     """Average dollars moved per trade over 24 hours, or 0 when unknowable.
 
@@ -188,6 +235,8 @@ def screen_pools(
     min_turnover: float = MIN_TURNOVER,
     turnover_tvl_floor: float = TURNOVER_TVL_FLOOR,
     idle_tvl_floor: float = IDLE_TVL_FLOOR,
+    unlisted_tvl_ceiling: float = UNLISTED_TVL_CEILING,
+    unlisted_turnover: float = UNLISTED_TURNOVER,
 ) -> Screening:
     """Drop pools whose own reported numbers contradict each other.
 
@@ -218,6 +267,25 @@ def screen_pools(
     ...              tx_count_24h=186)
     >>> screen_pools([ghost]).reasons()
     {'idle capital': 1}
+
+    And a pool may trade enough to clear that floor and still be claiming a
+    size nothing outside itself corroborates.
+
+    >>> usdc = Token(address="E", symbol="USDC", coingecko_id="usd-coin")
+    >>> opcat = Pool(address="o", base=t("OPCAT"), quote=usdc,
+    ...              reserve_usd=12_952_385.0, base_price_usd=1.0,
+    ...              quote_price_usd=1.0, volume_24h_usd=1_452_000.0,
+    ...              tx_count_24h=4_100)
+    >>> screen_pools([opcat]).reasons()
+    {'unlisted outsized claim': 1}
+
+    The same pool one tenth the size passes: it can no longer distort the
+    graph, so there is nothing to protect against.
+
+    >>> from dataclasses import replace
+    >>> small = replace(opcat, reserve_usd=1_295_238.0, volume_24h_usd=145_200.0)
+    >>> [p.base.symbol for p in screen_pools([small]).kept]
+    ['OPCAT']
     """
     out = Screening()
     for pool in pools:
@@ -237,6 +305,14 @@ def screen_pools(
 
         if pool.reserve_usd > turnover_tvl_floor and pool.turnover() < min_turnover:
             out.rejected.append((pool, "idle capital"))
+            continue
+
+        if (
+            pool.reserve_usd > unlisted_tvl_ceiling
+            and not is_listed(pool)
+            and pool.turnover() < unlisted_turnover
+        ):
+            out.rejected.append((pool, "unlisted outsized claim"))
             continue
 
         out.kept.append(pool)

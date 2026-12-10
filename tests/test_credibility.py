@@ -11,8 +11,11 @@ import pytest
 
 from cascade.data.credibility import (
     MAX_USD_PER_TRADE,
+    UNLISTED_TURNOVER,
+    UNLISTED_TVL_CEILING,
     fold_confusables,
     impersonates,
+    is_listed,
     screen_pools,
     usd_per_trade,
 )
@@ -163,12 +166,16 @@ class TestFabricatedReserves:
             pool = pool_factory(symbol, "USDC", tvl, volume_24h_usd=vol, tx_count_24h=tx)
             assert screen_pools([pool]).reasons() == {"idle capital": 1}, symbol
 
-    def test_the_quietest_genuine_pool_survives(self, pool_factory):
+    def test_the_quietest_genuine_pool_survives(self, pool_factory, tok):
         # PYUSD/USDC was the lowest-turnover pool in the sample that is
         # unambiguously real, at 0.327x daily. The threshold must leave it
         # comfortable room.
         pyusd = pool_factory(
-            "PYUSD", "USDC", 15_798_129.0, volume_24h_usd=5_172_975.0, tx_count_24h=1_723
+            tok("PYUSD", coingecko_id="paypal-usd"),
+            tok("USDC", coingecko_id="usd-coin"),
+            15_798_129.0,
+            volume_24h_usd=5_172_975.0,
+            tx_count_24h=1_723,
         )
         assert screen_pools([pyusd]).kept == [pyusd]
 
@@ -196,3 +203,106 @@ class TestFabricatedReserves:
         assert worst_fake < MIN_TURNOVER < quietest_real
         assert MIN_TURNOVER / worst_fake > 2.5
         assert quietest_real / MIN_TURNOVER > 10
+
+
+class TestUncorroboratedSize:
+    """A pool may only claim what something outside it supports.
+
+    Turnover cannot finish the job, and the measurement says why. On the same
+    1,459-pool sweep (2026-12-09), RAY/SOL -- indisputably real -- turned over
+    0.032x daily, and the fabricated MONERO/USDC claiming $111,914,152 turned
+    over 0.033x. No threshold on that axis separates them. A CoinGecko token id
+    does: it is the one fact about a pool that the pool did not report.
+    """
+
+    def test_a_listed_pool_is_one_with_ids_on_both_sides(self, pool_factory, tok):
+        usdc = tok("USDC", coingecko_id="usd-coin")
+        assert is_listed(pool_factory(tok("RAY", coingecko_id="raydium"), usdc, 1e6))
+        # A forged token paired against real USDC is still a forged token.
+        assert not is_listed(pool_factory(tok("OPCAT"), usdc, 1e6))
+
+    def test_the_surviving_fabricated_pools_are_rejected(self, pool_factory, tok):
+        # Every one of these cleared the turnover floor and sat at the top of
+        # the live graph's depth ranking, where it dominated arbitrage capacity
+        # and made every token it touched look protected.
+        usdc = tok("USDC", coingecko_id="usd-coin")
+        observed = [
+            ("MONERO", 111_914_152.0, 0.033),
+            ("GOTF", 81_181_630.0, 0.047),
+            ("ACR", 64_109_389.0, 0.043),
+            ("AKE", 48_356_495.0, 0.032),
+            ("UBF", 42_861_677.0, 0.054),
+            ("PEARL", 34_017_905.0, 0.025),
+            ("IOTA", 30_009_478.0, 0.051),
+            ("OPCAT", 12_952_385.0, 0.112),
+        ]
+        for symbol, tvl, turnover in observed:
+            pool = pool_factory(
+                tok(symbol), usdc, tvl,
+                volume_24h_usd=tvl * turnover, tx_count_24h=5_000,
+            )
+            assert screen_pools([pool]).reasons() == {
+                "unlisted outsized claim": 1
+            }, symbol
+
+    def test_quiet_listed_pools_a_turnover_floor_would_have_killed(self, pool_factory, tok):
+        # The reason the rule is about corroboration and not turnover: these
+        # trade at the same rate as the fakes above and are real.
+        usdc = tok("USDC", coingecko_id="usd-coin")
+        for symbol, cg_id, tvl, turnover in [
+            ("RAY", "raydium", 3_108_893.0, 0.032),
+            ("PENGU", "pudgy-penguins", 1_820_817.0, 0.070),
+            ("OUSD", "openusd", 15_527_203.0, 0.074),
+            ("USD1", "world-liberty-financial-usd", 9_954_242.0, 0.066),
+        ]:
+            pool = pool_factory(
+                tok(symbol, coingecko_id=cg_id), usdc, tvl,
+                volume_24h_usd=tvl * turnover, tx_count_24h=3_000,
+            )
+            assert screen_pools([pool]).kept == [pool], symbol
+
+    def test_real_trading_admits_an_unlisted_token_at_any_size(self, pool_factory, tok):
+        # A genuinely new token is unlisted for a while. The rule must not be
+        # a listing requirement: flow is admissible evidence too.
+        usdc = tok("USDC", coingecko_id="usd-coin")
+        rumors = pool_factory(
+            tok("RUMORS"), usdc, 7_014_347.0,
+            volume_24h_usd=4_917_057.0, tx_count_24h=41_000,
+        )
+        big = pool_factory(
+            tok("RUMORS"), usdc, 70_143_470.0,
+            volume_24h_usd=49_170_570.0, tx_count_24h=410_000,
+        )
+        assert screen_pools([rumors, big]).rejected == []
+
+    def test_a_small_unlisted_pool_is_not_asked_to_justify_itself(self, pool_factory, tok):
+        # Below the ceiling the pool cannot distort the graph, so there is
+        # nothing to protect against and no reason to drop a real venue.
+        quiet = pool_factory(
+            tok("OPCAT"), tok("USDC", coingecko_id="usd-coin"), 1_295_238.0,
+            volume_24h_usd=145_200.0, tx_count_24h=400,
+        )
+        assert screen_pools([quiet]).kept == [quiet]
+
+    def test_thresholds_sit_inside_the_observed_gaps(self):
+        # Size: the largest credibly-traded unlisted pool was RUMORS/USDC at
+        # $7.0M; the smallest pool this rule rejects claimed $11.1M.
+        assert 7_014_347.0 < UNLISTED_TVL_CEILING < 11_085_450.0
+        # Turnover: the busiest pool it rejects ran 0.112x.
+        assert UNLISTED_TURNOVER / 0.1121 > 2.5
+
+    def test_the_claim_is_removed_from_the_graph(self, pool_factory, tok):
+        # Depth is proportional to reserves, so the only test that matters is
+        # whether the fake is still the deepest edge once screening is done.
+        usdc = tok("USDC", coingecko_id="usd-coin")
+        real = pool_factory(
+            tok("SOL", coingecko_id="wrapped-solana"), usdc, 14_732_452.0,
+            volume_24h_usd=81_096_496.0, tx_count_24h=78_014,
+        )
+        fake = pool_factory(
+            tok("MONERO"), usdc, 111_914_152.0,
+            volume_24h_usd=3_693_167.0, tx_count_24h=5_000,
+        )
+        graph = TokenGraph.from_pools(screen_pools([real, fake]).kept)
+        assert all("MONERO" not in t.symbol for t in graph.tokens)
+        assert max(p.reserve_usd for p in graph.pools) == pytest.approx(14_732_452.0)
