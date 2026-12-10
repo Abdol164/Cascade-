@@ -53,6 +53,11 @@ from cascade.sim import transmission as tx
 from cascade.sim.cascade import CascadeResult
 from cascade.types import LST_MINTS, STABLE_MINTS
 
+#: Share of a token's dollar-anchored depth that must be exhausted before the
+#: exit is called broken. A half is not a tuned number: below it, more dollar
+#: depth survives than has failed, and the position can still leave.
+FLOOR_BREAK_SHARE = 0.5
+
 __all__ = [
     "Position",
     "PositionImpact",
@@ -465,7 +470,18 @@ def stress_test(
             if graph.pools[e].base.address in STABLE_MINTS
             or graph.pools[e].quote.address in STABLE_MINTS
         ]
-        floor_broke = any(bool(result.exhausted[e]) for e in stable_edges)
+        # Not "did any dollar route run out" -- on a live graph SOL touches
+        # 883 stable pools and some tiny one is always exhausted, so that test
+        # flags the most liquid asset in the system and stays silent on the
+        # illiquid ones. What matters is whether the dollar exit is still
+        # *there*, so weight each route by the depth it actually carries and
+        # call the floor broken only when most of that depth is gone.
+        stable_depth = {e: amm.depth_usd(graph.pools[e], params) for e in stable_edges}
+        total_floor = sum(stable_depth.values())
+        broken_floor = sum(
+            d for e, d in stable_depth.items() if bool(result.exhausted[e])
+        )
+        floor_broke = total_floor > 0.0 and broken_floor > FLOOR_BREAK_SHARE * total_floor
 
         if token.address in lst_mints:
             lst_overlap += pos.usd_value
