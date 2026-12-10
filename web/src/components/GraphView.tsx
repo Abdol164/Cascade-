@@ -19,6 +19,51 @@ interface Props {
   onHover(node: GraphNode | null): void;
 }
 
+const UI_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+const SYMBOL_FONT = `600 10.5px ${UI_FONT}`;
+const PCT_FONT = `10.5px ${UI_FONT}`;
+const RING_FONT = `9.5px ${UI_FONT}`;
+
+/** Halo allowance: .node-label paints a 3px stroke under the glyphs, so its
+ *  footprint is wider than its text on every side. */
+const HALO = 3;
+
+interface Box {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/** Text width in CSS pixels, measured with the font the label actually uses.
+ *  The canvas is created once and never attached to the document. */
+const measure = (() => {
+  let ctx: CanvasRenderingContext2D | null | undefined;
+  const cache = new Map<string, number>();
+  return (text: string, font: string): number => {
+    const key = `${font}|${text}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    if (ctx === undefined) ctx = document.createElement("canvas").getContext("2d");
+    // Without a 2d context (very old or headless environments) fall back to a
+    // deliberately generous estimate: too wide only costs a label.
+    const w = ctx ? ((ctx.font = font), ctx.measureText(text).width) : text.length * 7;
+    cache.set(key, w);
+    return w;
+  };
+})();
+
+/** The rectangle a centre-anchored label occupies, halo included. */
+const boxAt = (cx: number, baseline: number, w: number, fontPx: number): Box => ({
+  x1: cx - w / 2 - HALO,
+  y1: baseline - fontPx - HALO,
+  x2: cx + w / 2 + HALO,
+  y2: baseline + fontPx * 0.25 + HALO,
+});
+
+const overlaps = (a: Box, b: Box): boolean =>
+  !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+
 /** Mark shape by structural role. Hue is spent on the data, so shape carries
  *  whether a node is the hub, a dollar anchor, a SOL wrapper, or a plain token. */
 function shapeFor(role: string, r: number): string {
@@ -203,6 +248,12 @@ export default function GraphView({
     }
   }, [graph, edges, frames, ramps, colorBy, playhead, highlight, values, layout]);
 
+  const pctOf = useMemo(() => {
+    const m = new Map<number, number>();
+    scenario?.nodes.forEach((d) => m.set(d.id, d.pct));
+    return m;
+  }, [scenario]);
+
   // Direct labels, selectively and without collisions.
   //
   // Two rules. First, only name marks worth naming: the hub, the dollar
@@ -211,6 +262,13 @@ export default function GraphView({
   // place them greedily in priority order and drop any that would overlap a
   // label already placed. A clipped or stacked label is worse than no label,
   // and the tooltip and table still carry every value.
+  //
+  // The widths are measured, not estimated. A per-character guess was close
+  // enough at 138 tokens and wrong at 410: it under-read bold symbols and
+  // ignored the 3px halo stroke, so boxes that cleared each other by a pixel
+  // rendered as a stack. measureText with the same font is exact, and the
+  // ring labels are seeded into the occupied set so a node never lands on
+  // "β 0.00 · independent of SOL" either.
   const labelled = useMemo(() => {
     const byId = new Map(graph.nodes.map((n) => [n.id, n]));
     const ranked: { node: GraphNode; rank: number }[] = [];
@@ -230,34 +288,38 @@ export default function GraphView({
     for (const n of graph.nodes) if (n.role === "anchor") push(n, 20);
     ranked.sort((a, b) => a.rank - b.rank);
 
-    const placed: { x1: number; y1: number; x2: number; y2: number }[] = [];
+    const placed: Box[] = [];
+    // The ring ticks are drawn first and are not negotiable, so they claim
+    // their space before any node label asks for it.
+    layout.ringTicks.forEach((tick, i) => {
+      const text =
+        i === layout.ringTicks.length - 1
+          ? `β ${tick.beta.toFixed(2)} · independent of SOL`
+          : `β ${tick.beta.toFixed(2)}`;
+      const w = measure(text, RING_FONT);
+      const cy = size.h / 2 - tick.r - 4;
+      placed.push(boxAt(size.w / 2, cy, w, 9.5));
+    });
+
     const out: GraphNode[] = [];
     for (const { node } of ranked) {
       const p = layout.byId.get(node.id);
       if (!p) continue;
       const r = nodeRadius(node.tvl, node.role);
-      // Rough text metrics are enough here: the symbol plus an optional
-      // percentage, at ~5.6px per character.
-      const chars = node.symbol.length + (scenario ? 7 : 0);
-      const w = chars * 5.6 + 6;
-      const cy = p.y - r - 7;
-      const box = { x1: p.x - w / 2, y1: cy - 10, x2: p.x + w / 2, y2: cy + 3 };
-      const clash = placed.some(
-        (b) => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2),
-      );
-      if (clash) continue;
+      const pct = scenario ? pctOf.get(node.id) : undefined;
+      const w =
+        measure(node.symbol, SYMBOL_FONT) +
+        (pct !== undefined && colorBy === "impact"
+          ? measure(` ${pct.toFixed(1)}%`, PCT_FONT)
+          : 0);
+      const box = boxAt(p.x, p.y - r - 7, w, 10.5);
+      if (placed.some((b) => overlaps(box, b))) continue;
       placed.push(box);
       out.push(node);
       if (out.length >= 14) break;
     }
     return out;
-  }, [graph, scenario, highlight, selected, layout]);
-
-  const pctOf = useMemo(() => {
-    const m = new Map<number, number>();
-    scenario?.nodes.forEach((d) => m.set(d.id, d.pct));
-    return m;
-  }, [scenario]);
+  }, [graph, scenario, highlight, selected, layout, size, colorBy, pctOf]);
 
   return (
     <div className="graph-wrap" ref={wrapRef}>
@@ -282,22 +344,6 @@ export default function GraphView({
               r={tick.r}
               strokeWidth={1}
             />
-          ))}
-        </g>
-        {/* Ring labels print the beta a node on that ring actually has, so
-            distance from the middle converts back into a number. */}
-        <g className="ring-labels" fill={ramps.inkDim} fontSize={9.5}>
-          {layout.ringTicks.map((tick, i) => (
-            <text
-              key={tick.r}
-              x={size.w / 2}
-              y={size.h / 2 - tick.r - 4}
-              textAnchor="middle"
-            >
-              {i === layout.ringTicks.length - 1
-                ? `β ${tick.beta.toFixed(2)} · independent of SOL`
-                : `β ${tick.beta.toFixed(2)}`}
-            </text>
           ))}
         </g>
 
@@ -405,6 +451,24 @@ export default function GraphView({
           })}
         </g>
 
+        {/* Ring labels print the beta a node on that ring actually has, so
+            distance from the middle converts back into a number. Painted
+            after the marks, with the same halo the node labels use: drawn
+            underneath, 410 nodes bury them. */}
+        <g className="ring-labels" fill={ramps.inkDim} fontSize={9.5}>
+          {layout.ringTicks.map((tick, i) => (
+            <text
+              key={tick.r}
+              x={size.w / 2}
+              y={size.h / 2 - tick.r - 4}
+              textAnchor="middle"
+            >
+              {i === layout.ringTicks.length - 1
+                ? `β ${tick.beta.toFixed(2)} · independent of SOL`
+                : `β ${tick.beta.toFixed(2)}`}
+            </text>
+          ))}
+        </g>
         <g className="labels" pointerEvents="none">
           {labelled.map((node) => {
             const p = layout.byId.get(node.id);
