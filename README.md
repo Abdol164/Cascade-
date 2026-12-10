@@ -227,6 +227,34 @@ Six independent positions give 6. Six that are all SOL beta give ≈1. Covarianc
 rather than correlation, so position *size* counts: a 1% position isn't a full
 bet however independent it is.
 
+### The demo wallet, and what it is for
+
+`cascade stress --live` defaults to a $50,000 wallet assembled to be *defensible
+on its own terms* — every position is one a careful holder would describe as
+deliberately uncorrelated:
+
+| | USD | the holder's reasoning | SOL −60% |
+|---|---:|---|---:|
+| SOL | $12,000 | the position they know is SOL | −60.00% |
+| cbBTC | $9,000 | "bitcoin exposure, uncorrelated to Solana" | **−16.39%** |
+| HYPE | $8,000 | "a different L1 entirely" | **−21.91%** |
+| PUMP | $8,000 | openly a SOL-beta bet | −5.07% |
+| JLP | $7,000 | "yield, not directional" | **−20.92%** |
+| PYUSD | $6,000 | dollars — the one thing that should be independent | 0.00% |
+
+`$50,000 → $37,702 (24.60% loss) · 6 positions, 4.52 effective independent bets`
+
+The bitcoin position loses a sixth of its value in a Solana drawdown, and 2.72
+of those 16.39 points arrive *second-order or later* — through paths, not
+through any direct link to SOL. The openly-SOL bet is the smallest loser,
+because PUMP/USDC is a $17.9M pool and arbitrage pins it to the dollar. The
+model does not care what the thesis was; it cares what the plumbing is.
+
+Every mint is pinned by **CoinGecko token id**, not by ticker. Searching live
+Solana for `bonk` returns a pool at `SnsJYYnD…` with no CoinGecko id at all —
+real BONK is `DezXAZ8z…`. A demo wallet selected by symbol would have shipped
+holding a copycat.
+
 ### "Can I get out?"
 
 The question most stress tests skip. Selling size `V` must leave every pool
@@ -384,10 +412,53 @@ The bucketed TVL sweep below was designed against the fixture, where reserves
 are honest by construction. On live Solana it is the wrong axis, and the screen
 is doing work that the sampling strategy should not have required.
 
-Honest limitation: the screen reliably removes the catastrophic cases, but
-residual price-inflated pools in the tens of millions do survive it — the
-volume-sorted sample still contains entries at 0.05× turnover. The structural
-fix is to sample by activity, not to keep tightening a filter.
+### Where turnover runs out, and what replaces it
+
+Moving to the volume axis removed the catastrophic cases and left a residue one
+order of magnitude smaller. On the first full live sweep the eight deepest
+pools in the finished graph were all `X/USDC` on `raydium-clmm`, all between
+0.02× and 0.05× turnover, the largest claiming **$111,914,152**. Depth is
+proportional to reserves, so these were again the graph's main conduits.
+
+Raising `MIN_TURNOVER` does not fix it, and the measurement says why. On the
+same 1,459-pool sweep, RAY/SOL — indisputably real — turned over **0.032×**,
+and the fabricated MONERO/USDC turned over **0.033×**. PENGU/SOL ran 0.070×,
+below several of the fakes. **On the turnover axis the two populations
+overlap.** Any threshold that removes the fakes removes real Solana pools with
+them.
+
+What separates them is a fact that does not come from the pool. CoinGecko
+assigns a token id to an asset it tracks independently, across venues, with no
+stake in this pool's reported reserves. A pool can mint its own price; it
+cannot mint that.
+
+So the claim a pool may make scales with the corroboration behind it:
+
+| Evidence | Admitted |
+|---|---|
+| Both tokens carry a CoinGecko id | at any size, on the turnover floor alone |
+| Either side unlisted, under $10M | yes — too small to distort the graph |
+| Either side unlisted, over $10M | only at ≥ 0.3× turnover: flow must prove it |
+
+Both thresholds sit in measured gaps. All 36 surviving unlisted pools over $10M
+traded at or below 0.112×; the largest *credibly traded* unlisted pool was
+RUMORS/USDC at $7.0M and 0.70×; the smallest pool the rule rejects claimed
+$11.1M. An unlisted token backed by real trading still enters at any size, so
+this is not a listing requirement.
+
+The effect on the finished graph:
+
+| Deepest edge | before | after |
+|---|---|---|
+| 1 | MONERO/USDC $111.9M · 0.03× · unlisted | USDG/USDC $18.7M · 0.13× |
+| 2 | GOTF/USDC $81.2M · 0.05× · unlisted | PUMP/USDC $17.9M · 0.11× |
+| 3 | ACR/USDC $64.1M · 0.04× · unlisted | PYUSD/USDC $15.9M · 0.44× |
+| 4 | AKE/USDC $48.4M · 0.03× · unlisted | OUSD/USDC $15.5M · 0.07× |
+| 5 | NIGHT/USDC $43.1M · 0.04× · unlisted | SOL/USDC $14.7M · 5.50× |
+
+The direction of error is the reason to err this way at all. A fake deep pool
+makes a portfolio look *safer* than it is; a missing quiet pool makes it look
+*riskier*. A risk model should fail toward overstating risk.
 
 Rejections are recorded with their reason and surfaced by `cascade graph --live`,
 never filtered silently: dropping a real venue biases the graph just as surely as
@@ -400,12 +471,19 @@ TVL descending and paging therefore yields a couple of hundred pools and stops �
 and it's the wrong couple of hundred, since the deepest pools on Solana are the
 majors while the tokens that actually cascade are in the thin tail.
 
-The fix is to stop asking for one ordered list and **partition the TVL axis**.
-`reserve_in_usd_min` / `reserve_in_usd_max` turn one unreachable ranking into
-many short reachable ones — `[$50M, ∞)`, `[$20M, $50M)`, … `[$5k, $10k)` —
-spaced geometrically because pool TVL is roughly log-uniform, so no bucket
-overflows while the next sits empty. Buckets sweep concurrently behind a
+The fix is to stop asking for one ordered list and **partition an axis**.
+`h24_volume_usd_min` / `h24_volume_usd_max` turn one unreachable ranking into
+many short reachable ones — `[$100M, ∞)`, `[$46M, $100M)`, … `[$5k, $10k)` —
+spaced geometrically because the distribution is roughly log-uniform, so no
+bucket overflows while the next sits empty. Buckets sweep concurrently behind a
 semaphore, bounded by a client-side rate limiter rather than by latency.
+
+The axis is **24h volume, not TVL**, for the reason measured above: the TVL
+ordering samples a population that is ~98% fabricated. `reserve_in_usd_min` is
+still passed as a floor — it just no longer decides *which* pools are seen.
+A live sweep: **1,769 pools over 410 tokens in 190 s**, 36 of them held back by
+the corroboration rule and 390 by the screen in total, carrying
+**$978,733,399,712** of claimed TVL that the graph does not believe.
 
 Two further passes matter as much:
 
