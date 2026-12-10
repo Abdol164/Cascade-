@@ -159,7 +159,7 @@ def _positions(state: EngineState, raw: list[S.PositionIn]) -> list[Position]:
         return [Position(mint=p.mint, usd_value=p.usd, symbol=p.symbol) for p in raw]
     graph = state.graph
     out: list[Position] = []
-    for mint, usd in default_positions().items():
+    for mint, usd in default_positions(state).items():
         try:
             symbol = graph.tokens[graph.id_of(mint)].symbol
         except KeyError:

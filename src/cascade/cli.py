@@ -24,6 +24,7 @@ from cascade.config import settings
 from cascade.data.coingecko import CoinGeckoClient
 from cascade.data.discover import build_graph, estimate_external_anchors
 from cascade.data.fixtures import FIXTURE_NOTE, synthetic_pools, synthetic_portfolio
+from cascade.data.portfolios import live_demo_portfolio
 from cascade.graph.model import TokenGraph
 from cascade.portfolio.stress import Position, stress_test
 from cascade.sim import transmission as tx
@@ -46,7 +47,8 @@ console = Console()
 def _load_graph(
     live: bool,
     *,
-    min_tvl: float = 10_000.0,
+    min_volume: float = 5_000.0,
+    max_tokens: int | None = 400,
     portfolio_mints: tuple[str, ...] = (),
 ) -> tuple[TokenGraph, dict[str, object]]:
     config = settings()
@@ -77,7 +79,8 @@ def _load_graph(
                 )
             graph, report = await build_graph(
                 client,
-                min_tvl=min_tvl,
+                min_volume=min_volume,
+                max_tokens=max_tokens,
                 portfolio_mints=list(portfolio_mints),
             )
             if report.screening and report.screening.rejected:
@@ -95,9 +98,16 @@ def _load_graph(
     return asyncio.run(fetch())
 
 
-def _load_positions(path: Path | None) -> list[Position]:
+def _load_positions(path: Path | None, *, live: bool = False) -> list[Position]:
+    """Positions from a file, or the demo wallet that matches the graph.
+
+    The fixture wallet holds fixture mints, which resolve to nothing in a live
+    graph. Defaulting to it under ``--live`` would silently stress an empty
+    portfolio, so each graph gets the demo wallet built for it.
+    """
     if path is None:
-        return [Position(mint=m, usd_value=v) for m, v in synthetic_portfolio().items()]
+        holdings = live_demo_portfolio() if live else synthetic_portfolio()
+        return [Position(mint=m, usd_value=v) for m, v in holdings.items()]
     raw = json.loads(path.read_text())
     if isinstance(raw, dict):
         return [Position(mint=str(k), usd_value=float(v)) for k, v in raw.items()]
@@ -119,10 +129,17 @@ def _load_positions(path: Path | None) -> list[Position]:
 @app.command()
 def graph(
     live: Annotated[bool, typer.Option(help="Fetch from CoinGecko.")] = False,
-    min_tvl: Annotated[float, typer.Option(help="Discovery TVL floor, USD.")] = 10_000.0,
+    min_volume: Annotated[
+        float, typer.Option(help="Discovery 24h-volume floor, USD.")
+    ] = 5_000.0,
+    max_tokens: Annotated[
+        int, typer.Option(help="Token budget for the graph; 0 for no cap.")
+    ] = 400,
 ) -> None:
     """Build the contagion graph and describe it."""
-    g, meta = _load_graph(live, min_tvl=min_tvl)
+    g, meta = _load_graph(
+        live, min_volume=min_volume, max_tokens=max_tokens or None
+    )
     info = g.describe()
 
     table = Table(title="Contagion graph", show_header=False)
@@ -213,7 +230,7 @@ def stress(
     threshold: Annotated[float, typer.Option(help="Flag losses beyond this %.")] = 30.0,
 ) -> None:
     """Stress a portfolio and attribute the damage."""
-    held = _load_positions(positions)
+    held = _load_positions(positions, live=live)
     g, _ = _load_graph(live, portfolio_mints=tuple(p.mint for p in held))
     system = tx.build_system(g)
     result = simulate(g, {g.id_of(SOL_MINT): shock_from_pct(sol)})
@@ -283,7 +300,7 @@ def sweep(
     live: bool = False,
 ) -> None:
     """Run a ladder of SOL shocks to expose where the floors break."""
-    held = _load_positions(positions)
+    held = _load_positions(positions, live=live)
     g, _ = _load_graph(live, portfolio_mints=tuple(p.mint for p in held))
     system = tx.build_system(g)
 
@@ -433,9 +450,9 @@ def monitor(
 
     from cascade.sim.live import LiveMonitor, Tick, WebSocketFeed
 
-    held = _load_positions(positions)
     config = settings()
     use_replay = replay or config.cascade_offline or not config.has_key
+    held = _load_positions(positions, live=not use_replay)
     g, _ = _load_graph(not use_replay, portfolio_mints=tuple(p.mint for p in held))
 
     mon = LiveMonitor(
@@ -487,7 +504,7 @@ def monitor(
 
 @app.command()
 def snapshot(
-    min_tvl: Annotated[float, typer.Option()] = 10_000.0,
+    min_volume: Annotated[float, typer.Option()] = 5_000.0,
     out: Annotated[Path | None, typer.Option(help="Where to write the graph JSON.")] = None,
 ) -> None:
     """Fetch a live graph once and save it, so later runs need no network."""
@@ -500,7 +517,7 @@ def snapshot(
 
     async def run() -> None:
         async with CoinGeckoClient(config) as client:
-            g, report = await build_graph(client, min_tvl=min_tvl)
+            g, report = await build_graph(client, min_volume=min_volume)
             console.print(report.summary())
             payload = {
                 "tokens": [
@@ -653,7 +670,7 @@ def export_web(
                 else ""
             ),
         }
-        for mint, usd in default_positions().items()
+        for mint, usd in default_positions(state).items()
     ]
 
     scenarios: dict[str, object] = {}
