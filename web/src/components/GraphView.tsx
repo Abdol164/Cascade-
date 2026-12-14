@@ -54,11 +54,17 @@ const measure = (() => {
 })();
 
 /** The rectangle a centre-anchored label occupies, halo included. */
+/** Breathing room on top of the halo. Labels that merely fail to overlap still
+ *  read as a stack when they share a column, which is exactly what happens
+ *  above the hub: it is the densest part of the picture and the part the eye
+ *  goes to first. Demanding a real gap drops the third name instead. */
+const GUTTER = 5;
+
 const boxAt = (cx: number, baseline: number, w: number, fontPx: number): Box => ({
   x1: cx - w / 2 - HALO,
-  y1: baseline - fontPx - HALO,
+  y1: baseline - fontPx - HALO - GUTTER,
   x2: cx + w / 2 + HALO,
-  y2: baseline + fontPx * 0.25 + HALO,
+  y2: baseline + fontPx * 0.25 + HALO + GUTTER,
 });
 
 const overlaps = (a: Box, b: Box): boolean =>
